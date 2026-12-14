@@ -15,7 +15,6 @@ mod counter;
 pub mod durations;
 mod engine;
 pub mod fsutil;
-mod import;
 pub mod layout;
 pub mod mail;
 pub mod net;
@@ -23,7 +22,6 @@ mod reconcile;
 pub mod record;
 mod service;
 mod smtp;
-mod state;
 pub mod target;
 
 #[cfg(test)]
@@ -34,15 +32,13 @@ mod smtp_tests;
 mod testutil;
 
 pub use async_trait::async_trait;
-pub use config::{Backfill, Config, ConfigError, RefillMode};
-pub use import::ImportReport;
+pub use config::{Config, ConfigError};
 pub use layout::Layout;
 pub use mail::{Attachment, Envelope, Mail, MailId};
-pub use reconcile::ReconcileReport;
-pub use record::{MailRecord, Receipt, ReceiptSource};
+pub use reconcile::{PlannedWrite, ReconcileOptions, ReconcileReport};
+pub use record::MailRecord;
 pub use service::{BoundService, Service};
 pub use target::{
-    Journal, Registry, ShrinkPolicy, Target, TargetError, TargetFactory, TargetInstance,
-    parse_params,
+    Journal, Registry, Target, TargetError, TargetFactory, TargetInstance, parse_params,
 };
 pub use toml;

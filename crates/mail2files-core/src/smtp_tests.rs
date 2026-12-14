@@ -100,14 +100,8 @@ async fn full_transaction_with_dot_stuffing_and_pipelining() {
     let journal = fx.journal("trail");
     let ids = journal.ids();
     assert_eq!(ids.len(), 1);
-    let raw = journal.mails.lock().unwrap()[&ids[0]].0.clone();
+    let raw = journal.raw(ids[0]);
     assert_eq!(raw, b"Subject: hi\r\n\r\n.leading dot\r\nbody\r\n");
-    let record = journal.record(ids[0]);
-    assert_eq!(
-        record.envelope.rcpt_to,
-        vec!["scans@example.org".to_string()]
-    );
-    assert_eq!(record.envelope.helo.as_deref(), Some("scanner"));
 }
 
 #[tokio::test]

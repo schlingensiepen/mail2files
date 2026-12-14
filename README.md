@@ -3,19 +3,20 @@
 An SMTP gateway that stores incoming mail and its attachments into a list of
 pluggable **targets**. A typical use is a network scanner that sends scans
 by mail: mail2files accepts them and drops the PDFs into one or more
-directories, while keeping a complete journal from which it can refill any
-target after an outage.
+directories, while keeping every mail in a plain trail folder from which it
+refills any target after an outage.
 
 - Small SMTP server (ESMTP with SIZE and PIPELINING), built on the protocol
   parser [`smtp-proto`](https://crates.io/crates/smtp-proto) and the MIME
   parser [`mail-parser`](https://crates.io/crates/mail-parser).
 - **Trails first:** every mail is stored durably in one or more trails
-  (`.eml` plus a JSON record) *before* it is acknowledged with `250`.
+  (one plain `.eml` file per mail) *before* it is acknowledged with `250`.
 - **Targets second:** attachments are then delivered to all other targets
   (for example directories), decoupled from the SMTP reply.
-- **Refill:** a reconcile worker uses the trails to fill targets that were
-  unavailable, keeps several trails in sync, and shrinks size-limited
-  targets safely.
+- **Refill:** a reconcile worker compares the trails with the targets and
+  writes what is missing, for example after an outage. It keeps no state
+  of its own: the files are the state. A dry run shows what it would
+  write.
 - **Plugins:** target types are Rust crates. Derived binaries add their own
   types in a separate repository without touching this one.
 
@@ -37,9 +38,8 @@ Command line:
 |---|---|
 | `-c, --config <FILE>` | Configuration file (default `/etc/mail2files/mail2files.toml`, env `MAIL2FILES_CONFIG`) |
 | `--check-config` | Validate the configuration and exit (exit code 2 on errors) |
-| `--reconcile-now` | Run one reconcile pass and exit |
 | `--listen <ADDR>` | Override `server.listen` |
-| `import-trail <DIR> [--no-mark-delivered]` | Import a trail of an older mail2files version (see below) |
+| `reconcile [--dry-run] [--all \| --window <DURATION>]` | Run one reconcile pass and exit; `--dry-run` only lists what would be written (see *Reconcile semantics*) |
 
 Logging goes to stderr; the level is set with `MAIL2FILES_LOG`
 (for example `MAIL2FILES_LOG=debug`).
@@ -62,8 +62,7 @@ Logging goes to stderr; the level is set with `MAIL2FILES_LOG`
    different mail (for example after the counter state was lost), nothing
    is overwritten and the mail gets a new id.
 4. In the background, the attachments are delivered to every other target.
-   Each success is recorded as a **receipt** in the trail records. Failures
-   trigger the reconcile worker.
+   Failures trigger the reconcile worker.
 
 ## Configuration
 
@@ -81,7 +80,7 @@ Durations are written like `30s`, `15m`, `1h30m`, `7d`, `2w`; sizes like
 | `hostname` | `mail2files` | Name in the SMTP greeting |
 | `max_message_size` | `32 MiB` | Largest accepted message |
 | `allowed_networks` | `[]` (all) | Allowed client networks in CIDR notation |
-| `state_dir` | `/var/lib/mail2files` | Sequence counter and target bookkeeping |
+| `state_dir` | `/var/lib/mail2files` | Sequence counter and ids of rejected mails |
 | `idle_timeout` | `5m` | Idle timeout of a session |
 | `max_connections` | `32` | Concurrent sessions |
 | `max_connections_per_ip` | `8` | Concurrent sessions per client address |
@@ -104,6 +103,7 @@ Durations are written like `30s`, `15m`, `1h30m`, `7d`, `2w`; sizes like
 | `run_timeout` | `10m` | Upper bound of a pass; an aborted pass is re-queued |
 | `on_startup` | `true` | Run a pass after start |
 | `max_pending_per_target` | `4` | Operations per target that may hang at once before the target counts as unavailable |
+| `window` | `7d` | Mails of this age or younger are checked against the targets in each pass; `"all"` checks every mail |
 
 ### `[[target]]` — common keys
 
@@ -111,10 +111,9 @@ Targets form an ordered list. Every entry has:
 
 | Key | Meaning |
 |---|---|
-| `name` | Unique name (letters, digits, `-`, `_`, `.`). Receipts refer to it — renaming a target makes it a new target. |
+| `name` | Unique name (letters, digits, `-`, `_`, `.`) |
 | `type` | Target type, e.g. `trail` or `path` |
-| `refill` | `undelivered` (default), `missing` or `none` — not for trails |
-| `backfill` | `none` (default), a duration such as `30d`, or `all` — not for trails |
+| `refill` | `true` (default) or `false`: whether the reconcile worker fills this target — not for trails |
 
 All other keys belong to the target type.
 
@@ -124,14 +123,16 @@ silently writing into the empty mount point.
 
 ### Type `trail`
 
-Stores `<path>/<YYYY>/<id>.eml` and `<path>/<YYYY>/<id>.json` (metadata and
-receipts). At least one trail is required.
+A flat folder with one file per mail,
+`[YYYY-MM-DD] [HH-MM-SS] [NNNN] scan.eml`, holding the raw message as
+received. Nothing else is stored there. Files of older versions without
+sequence number (`[YYYY-MM-DD] [HH-MM-SS] scan.eml`) are read as well;
+other files in the folder are ignored. At least one trail is required.
 
 | Key | Default | Meaning |
 |---|---|---|
 | `path` | — | Root directory (absolute, must exist) |
 | `fsync` | `true` | Sync files and directories after writing |
-| `allow_ambiguous_layout` | `false` | Force a layout that does not produce unique names (see below) |
 
 ### Type `path`
 
@@ -142,8 +143,6 @@ Stores the attachments of each mail.
 | `path` | — | Root directory (absolute, must exist) |
 | `layout` | `{year}/[{date}] [{time}] [{seq}] {filename}` | Relative path of each file |
 | `filter` | `[]` (all) | Extensions (`"pdf"`) or MIME types (`"application/pdf"`, `"image/*"`) |
-| `max_size` | — | Shrink the target above this size |
-| `max_age` | — | Remove mails older than this |
 | `fsync` | `true` | Sync files and directories after writing |
 | `allow_ambiguous_layout` | `false` | Force a layout that does not produce unique names (see below) |
 
@@ -151,9 +150,7 @@ Attachment names are sanitized: characters that are invalid on common
 file systems (including SMB shares) are replaced, leading dots and trailing
 dots and spaces are removed, names are limited to 150 bytes (the extension
 is kept), and names that differ only in case get a suffix such as
-`scan (2).pdf`. An existing file with different content is never
-overwritten; it counts as modified by the user (see *Reconcile
-semantics*). On file systems without hard links (some SMB/CIFS shares)
+`scan (2).pdf`. Existing files are never overwritten or deleted. On file systems without hard links (some SMB/CIFS shares)
 new files are created by check-and-rename; a warning is logged once.
 
 Layout placeholders: `{year}`, `{month}`, `{day}`, `{date}` (`YYYY-MM-DD`),
@@ -162,66 +159,51 @@ Layout placeholders: `{year}`, `{month}`, `{day}`, `{date}` (`YYYY-MM-DD`),
 `Scans-{year}/[{date}] [{time}] [{seq}] {filename}` starts a new folder
 every year. The file name part must contain `{filename}` (or `{stem}`).
 
+**Presence.** An attachment counts as present when a file with its
+rendered name exists — whatever sequence number the name carries. Older
+versions numbered every attachment separately, and their trails have no
+number at all; this rule recognises their files, so nothing is stored
+twice. A mail from a trail without sequence number that is missing in a
+target is written with `0000`.
+
 The layout must produce unique names: somewhere in the path it needs
 `{id}`, or the date (`{date}`, or `{year}`, `{month}` and `{day}`),
-`{time}` and `{seq}`. That is how mail2files maps files back to their
-mails. `--check-config` rejects other layouts. Setting
+`{time}` and `{seq}`. `--check-config` rejects other layouts. Setting
 `allow_ambiguous_layout = true` forces them anyway: a name clash with a
 file of different content is then resolved by appending the Unix time in
 milliseconds as hex to the stem (`scan-19b2f1c3a80.pdf`). Such a target
-cannot verify presence (refill mode `missing` stores again) and cannot
-shrink (`max_size` and `max_age` are rejected).
-
-Files named like the default layout
-(`[YYYY-MM-DD] [HH-MM-SS] [NNNN] name`) are always recognised.
+cannot tell which mails it holds; every pass stores the mails of the
+window again (identical files are recognised and kept).
 
 ## Reconcile semantics
 
-A reconcile pass runs at start, at the configured interval, after a failed
-delivery, and when an unavailable target comes back.
+mail2files keeps no delivery state. The trails hold the mails, the
+targets hold the files, and a reconcile pass compares the two. A pass runs
+at start, at the configured interval, after a failed delivery, and when an
+unavailable target comes back.
 
 1. **Trails fill each other.** Every mail present in any reachable trail is
-   copied into the reachable trails that lack it; their receipts are merged.
-2. **Targets are refilled from the trails**, per target `refill` mode:
-   - `undelivered` — store every mail without a receipt for this target.
-     A file you delete from the target later is **not** restored.
-   - `missing` — additionally restore mails that are no longer completely
-     present in the target (for `path`: every expected file with the
-     expected size), even if they were delivered before. Mails imported
-     from an older version are not checked.
-   - `none` — never refill.
+   copied, under the same file name, into the reachable trails that lack
+   it. This always covers all mails.
+2. **Targets get what they lack.** For every mail in the window
+   (`reconcile.window`, default the last 7 days; newest first) and every
+   target with `refill = true`, mail2files works out which files the
+   target should hold and writes those that are missing (see *Presence*
+   above). Nothing is ever deleted or overwritten, so a file removed from
+   a target within the window is written again.
+3. **Dry run.** `mail2files reconcile --dry-run` runs the same pass but
+   only prints every write it would do (`would write <target> <mail>
+   <path>`) and a summary. `--all` checks every mail in the trails instead
+   of the window, `--window 30d` another window. Use it before the first
+   start on existing folders to see that existing files are recognised.
 
-   Mails without a receipt are handled first, oldest first; the audit of
-   mode `missing` follows newest first and uses at most half of
-   `run_timeout` per pass; on very large archives the oldest mails may not
-   be audited in every pass.
-
-   If a target holds a file of the mail with different content (for
-   example a PDF that a user edited in place), it is left alone and the
-   mail counts as delivered (`modified` receipt); it is neither a failure
-   nor restored later.
-
-   A mail the MIME parser cannot handle is kept in the trails
-   (`parse_failed` in its record) but not delivered to other targets.
-
-   Presence of some files never counts as delivered: a mail without a
-   receipt is stored again. Stores are idempotent and complete partly
-   present mails (for example after a crash between two attachments).
-   Receipts are written right after each delivery, so an interrupted pass
-   loses no work. Targets are refilled concurrently. A mail that fails
-   (for example because the target rejects its file name) is logged and
-   skipped; the pass continues and tries it again next time. A target that
-   times out, or fails five mails in a row, is skipped for the rest of the
-   pass.
-3. **Backfill** limits how far back a target is filled, measured from the
-   moment the target first appeared in the configuration: `none` only takes
-   mails received afterwards, `30d` also the 30 days before, `all` the
-   complete trail.
-4. **Shrinking** (`max_size`, `max_age`) removes the oldest mails of a
-   target, but only mails that are in a trail **and** confirmed by at least
-   one other target that does not shrink. Removed mails are marked in the
-   receipts and never refilled into that target. Shrinking runs after the
-   refills and also when some mails failed to refill.
+A mail the MIME parser cannot handle is kept in the trails but not
+delivered to other targets. A mail that fails (for example because the
+target rejects its file name) is logged and skipped; the pass continues
+and tries it again next time. A target that times out, or fails five mails
+in a row, is skipped for the rest of the pass. A pass that exceeds
+`run_timeout` is aborted and re-queued; since the newest mails come first,
+the most recent outage is handled first.
 
 Every target operation runs with a timeout and a bounded number of pending
 operations per target, so a hanging mount affects only its own target. A
@@ -296,30 +278,17 @@ should listen on port 2525.
 
 ### Migrating from an older version
 
-Older versions wrote `[YYYY-MM-DD] [HH-MM-SS] scan.eml` files (the
-earliest ones maildir files named `<unix seconds>.M…P…Q….<host>`) into a
-trail folder. Import them once, as the service user, so the trail files
-belong to it:
-
-```sh
-runuser -u mail2files -- mail2files --config /etc/mail2files/mail2files.toml \
-    import-trail /old/trail
-```
-
-`import-trail` refuses to run as root unless `--allow-root` is given. It
-lists every file it does not recognise; those are not imported.
-
-The imported mails are marked as delivered to all configured targets (use
-`--no-mark-delivered` to have them delivered again). Repeating the import
-is harmless. Attachment files written by older versions are recognised by
-the `path` type and are not duplicated.
+No import is needed. Point a `trail` target at the old trail folder: its
+`[YYYY-MM-DD] [HH-MM-SS] scan.eml` files are read as they are, new mails
+are added next to them, and other files there are ignored.
 
 Older versions wrote attachments flat into each folder as
 `[YYYY-MM-DD] [HH-MM-SS] [NNNN] name`. To keep that naming, use the
 layout `[{date}] [{time}] [{seq}] {filename}`; to start one folder per
 year, use for example `Scans-{year}/[{date}] [{time}] [{seq}] {filename}`.
-Older versions counted `NNNN` per attachment, mail2files counts per mail;
-names stay unique because they also contain the attachment name.
+Before the first start, check with
+`mail2files reconcile --dry-run --all` that the existing files are
+recognised: it should list only real gaps.
 
 ## Building a derived binary in a separate repository
 
@@ -363,7 +332,7 @@ impl Target for ExampleTarget {
     }
 
     async fn store(&self, mail: &Mail) -> Result<(), TargetError> {
-        // Must be idempotent: the same mail may be stored again after a lost receipt.
+        // Must be idempotent: the reconcile worker may store a mail again.
         for attachment in mail.attachments() {
             println!("{} -> {}: {}", mail.id(), self.endpoint, attachment.filename);
         }
@@ -400,10 +369,10 @@ fn main() -> ExitCode {
 The new type is then available as `[[target]] type = "example"`, together
 with `trail` and `path`. `Registry::register` panics if the type name is
 taken (use `Registry::replace` to override a built-in type deliberately).
-Implementing `Target::contains` enables refill mode `missing`;
-`shrink_policy`, `usage` and `remove` enable shrinking. A store that finds
-a different object under its name must return `TargetError::Conflict`
-instead of overwriting it.
+Implementing `Target::missing` lets the reconcile worker (and its dry
+run) see which parts of a mail a target lacks; without it, every mail of
+the window is stored again, so `store` must recognise what it already
+holds. A target never overwrites or deletes existing objects.
 
 ## Development
 

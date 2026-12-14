@@ -3,16 +3,12 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
-    time::Duration,
 };
 
 use async_trait::async_trait;
 use serde::de::DeserializeOwned;
 
-use crate::{
-    mail::{Mail, MailId},
-    record::MailRecord,
-};
+use crate::mail::{Mail, MailId};
 
 /// Error of a target operation.
 #[derive(Debug, thiserror::Error)]
@@ -39,38 +35,29 @@ pub enum TargetError {
     Other(String),
 }
 
-/// Limits after which the reconcile worker removes the oldest mails from a
-/// target. Removal only happens for mails that are safe in a trail and
-/// confirmed by at least one target that does not shrink.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct ShrinkPolicy {
-    /// Keep the target below this many bytes.
-    pub max_size: Option<u64>,
-    /// Remove mails older than this.
-    pub max_age: Option<Duration>,
-}
-
 /// A delivery target (for example a directory).
 ///
-/// Implementations must make [`Target::store`] idempotent: storing the same
-/// mail twice must not create duplicates, and storing a mail that is only
-/// partly present must complete it. The reconcile worker relies on this: it
-/// stores every mail without a receipt again instead of guessing from
-/// partial presence. A store that fails half-way must return an error; it
-/// is retried later.
+/// There is no stored delivery state: the target itself is the state. The
+/// reconcile worker asks [`Target::missing`] which files of a mail the
+/// target lacks and calls [`Target::store`] for those mails. Both must
+/// recognise files that were stored earlier, also under another sequence
+/// number (older versions numbered attachments differently), and `store`
+/// must never overwrite or delete an existing file. A store that fails
+/// half-way must return an error; it is retried later.
 #[async_trait]
 pub trait Target: Send + Sync + 'static {
     /// Checks that the target is reachable and usable.
     async fn probe(&self) -> Result<(), TargetError>;
 
-    /// Stores a mail (typically its attachments).
+    /// Stores the parts of a mail (typically its attachments) that the
+    /// target does not hold yet.
     async fn store(&self, mail: &Mail) -> Result<(), TargetError>;
 
-    /// Whether the mail described by `record` is **completely** present
-    /// (every file it would store exists with the expected content size).
-    /// `None` if the target cannot tell. Used by refill mode `missing` to
-    /// restore mails that were removed from the target.
-    async fn contains(&self, _record: &MailRecord) -> Result<Option<bool>, TargetError> {
+    /// What [`Target::store`] would write for this mail, as human-readable
+    /// items (for example relative paths); empty if the mail is complete.
+    /// `None` if the target cannot tell: the reconcile worker then calls
+    /// `store`, which must be idempotent.
+    async fn missing(&self, _mail: &Mail) -> Result<Option<Vec<String>>, TargetError> {
         Ok(None)
     }
 
@@ -79,52 +66,30 @@ pub trait Target: Send + Sync + 'static {
     async fn maintenance(&self) -> Result<(), TargetError> {
         Ok(())
     }
-
-    /// Shrink limits, if the target is configured to shrink.
-    fn shrink_policy(&self) -> Option<ShrinkPolicy> {
-        None
-    }
-
-    /// Bytes used per mail; required when [`Target::shrink_policy`] is set.
-    async fn usage(&self) -> Result<BTreeMap<MailId, u64>, TargetError> {
-        Err(TargetError::Unsupported)
-    }
-
-    /// Removes a mail; required when [`Target::shrink_policy`] is set.
-    async fn remove(&self, _id: MailId) -> Result<(), TargetError> {
-        Err(TargetError::Unsupported)
-    }
 }
 
-/// A trail: the journal that holds every accepted mail and its record.
-///
-/// Trails are written before a mail is acknowledged and are the source for
-/// refilling all other targets. Several trails replicate each other.
+/// A trail: a plain directory of raw mails, one file per mail, written
+/// before a mail is acknowledged. Trails are the source for refilling all
+/// other targets; several trails replicate each other by file name.
 #[async_trait]
 pub trait Journal: Send + Sync + 'static {
     /// Checks that the trail is reachable and usable.
     async fn probe(&self) -> Result<(), TargetError>;
 
-    /// Durably stores the raw mail and its record.
+    /// Durably stores the raw mail under the name derived from its id.
     ///
-    /// If a mail with the same id already exists, implementations compare
-    /// the content (the record's SHA-256): the same mail only merges the
-    /// receipts into the stored record; a different mail must not be
-    /// overwritten and yields [`TargetError::Conflict`]. On a conflict the
-    /// service retries the acceptance with a new id.
+    /// If that name exists already with the same content, nothing happens;
+    /// with a different content nothing is overwritten and the result is
+    /// [`TargetError::Conflict`]. On a conflict the service retries the
+    /// acceptance with a new id.
     async fn append(&self, mail: &Mail) -> Result<(), TargetError>;
 
-    /// Ids of all mails in the trail.
+    /// Ids of all mails in the trail (including legacy ids without
+    /// sequence number).
     async fn list(&self) -> Result<BTreeSet<MailId>, TargetError>;
 
     /// Reads the raw message.
     async fn read_raw(&self, id: MailId) -> Result<Vec<u8>, TargetError>;
-
-    /// Reads the record (reconstructing it from the raw message if needed).
-    async fn read_record(&self, id: MailId) -> Result<MailRecord, TargetError>;
-
-    /// Replaces the stored record.
-    async fn write_record(&self, record: &MailRecord) -> Result<(), TargetError>;
 
     /// Deletes a mail; used to roll back a failed acceptance.
     async fn discard(&self, id: MailId) -> Result<(), TargetError>;
@@ -146,11 +111,11 @@ pub enum TargetInstance {
 
 /// Creates targets of one type from their `[[target]]` parameters.
 pub trait TargetFactory: Send + Sync + 'static {
-    /// Whether this type is a trail. Trails take no `refill` / `backfill`.
+    /// Whether this type is a trail. Trails take no `refill`.
     fn is_journal(&self) -> bool;
 
     /// Builds a target. `params` holds every key of the `[[target]]` entry
-    /// except `name`, `type`, `refill` and `backfill`; unknown keys should
+    /// except `name`, `type` and `refill`; unknown keys should
     /// be rejected (see [`parse_params`]).
     fn create(&self, name: &str, params: toml::Table) -> Result<TargetInstance, String>;
 }

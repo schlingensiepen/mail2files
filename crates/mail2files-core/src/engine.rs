@@ -20,12 +20,10 @@ use tokio::{
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    config::{Backfill, RefillMode},
     counter::SeqCounter,
     fsutil::write_atomic,
     mail::{Envelope, Mail, MailId},
-    record::{MailRecord, Receipt, ReceiptSource},
-    target::{Journal, ShrinkPolicy, Target, TargetError},
+    target::{Journal, Target, TargetError},
 };
 
 /// How often acceptance retries with a new id after an id conflict.
@@ -104,29 +102,11 @@ impl<T: ?Sized + Send + Sync + 'static> Slot<T> {
     }
 }
 
-/// A non-trail target with its refill settings.
+/// A non-trail target with its refill setting.
 pub(crate) struct SinkSlot {
     pub slot: Slot<dyn Target>,
-    pub refill: RefillMode,
-    pub backfill: Backfill,
-    pub first_seen: Timestamp,
-    pub shrink: Option<ShrinkPolicy>,
-}
-
-impl SinkSlot {
-    /// Mails received before this time are not refilled.
-    pub fn cutoff(&self) -> Option<Timestamp> {
-        match self.backfill {
-            Backfill::All => None,
-            Backfill::None => Some(self.first_seen),
-            Backfill::Window(window) => Some(
-                jiff::SignedDuration::try_from(window)
-                    .ok()
-                    .and_then(|d| self.first_seen.checked_sub(d).ok())
-                    .unwrap_or(Timestamp::MIN),
-            ),
-        }
-    }
+    /// Whether the reconcile worker fills this target from the trails.
+    pub refill: bool,
 }
 
 /// Why a mail was not accepted. Always answered with a temporary SMTP
@@ -155,8 +135,6 @@ pub struct Engine {
     /// Ids whose acceptance is not decided yet (or whose conflict cleanup
     /// is still running); the reconcile worker leaves them alone.
     accepting: Mutex<BTreeSet<MailId>>,
-    pub(crate) run_timeout: Duration,
-    record_lock: tokio::sync::Mutex<()>,
     pub(crate) wake: Notify,
     inflight: AtomicUsize,
     idle: Notify,
@@ -169,7 +147,6 @@ impl Engine {
         counter: SeqCounter,
         min_trails: usize,
         op_timeout: Duration,
-        run_timeout: Duration,
         state_dir: PathBuf,
     ) -> Self {
         let rejected_path = state_dir.join("rejected.json");
@@ -188,8 +165,6 @@ impl Engine {
             rejected_path,
             rejected_writer: Arc::new(Mutex::new(())),
             accepting: Mutex::new(BTreeSet::new()),
-            run_timeout,
-            record_lock: tokio::sync::Mutex::new(()),
             wake: Notify::new(),
             inflight: AtomicUsize::new(0),
             idle: Notify::new(),
@@ -528,7 +503,6 @@ impl Engine {
                 (sink, result)
             });
         }
-        let mut receipts = BTreeMap::new();
         let mut failed = false;
         while let Some(joined) = set.join_next().await {
             let Ok((sink, result)) = joined else {
@@ -536,25 +510,12 @@ impl Engine {
                 continue;
             };
             match result {
-                Ok(()) => {
-                    debug!(mail = %id, target = %sink.slot.name, "delivered");
-                    receipts.insert(sink.slot.name.clone(), Receipt::now(ReceiptSource::Intake));
-                }
-                Err(TargetError::Conflict(e)) => {
-                    warn!(mail = %id, target = %sink.slot.name, error = %e, "target holds different content under this name; left as is");
-                    receipts.insert(
-                        sink.slot.name.clone(),
-                        Receipt::now(ReceiptSource::Modified),
-                    );
-                }
+                Ok(()) => debug!(mail = %id, target = %sink.slot.name, "delivered"),
                 Err(e) => {
                     warn!(mail = %id, target = %sink.slot.name, error = %e, "delivery failed, will refill");
                     failed = true;
                 }
             }
-        }
-        if !receipts.is_empty() {
-            self.persist(id, &receipts).await;
         }
         if failed {
             self.request_reconcile();
@@ -573,61 +534,6 @@ impl Engine {
             }
         })
         .await;
-    }
-
-    /// Merges `extra` receipts into the record of `id` in every available
-    /// trail that holds the mail, and aligns diverging records. Returns the
-    /// number of records written.
-    pub(crate) async fn persist(&self, id: MailId, extra: &BTreeMap<String, Receipt>) -> usize {
-        let _guard = self.record_lock.lock().await;
-        let mut records: Vec<(usize, MailRecord)> = Vec::new();
-        for (index, journal) in self.journals.iter().enumerate() {
-            if !journal.is_available() {
-                continue;
-            }
-            match journal
-                .call(move |j| async move { j.read_record(id).await })
-                .await
-            {
-                Ok(record) => records.push((index, record)),
-                Err(TargetError::NotFound(_)) => {}
-                Err(e) => {
-                    warn!(mail = %id, trail = %journal.name, error = %e, "cannot read record")
-                }
-            }
-        }
-        if records.is_empty() {
-            return 0;
-        }
-        // A record rebuilt from the raw mail lacks envelope data; prefer an
-        // original one as the base.
-        let base = records
-            .iter()
-            .position(|(_, r)| !r.reconstructed)
-            .unwrap_or(0);
-        let mut merged = records[base].1.clone();
-        for (_, record) in &records {
-            merged.merge_receipts(&record.receipts);
-        }
-        merged.merge_receipts(extra);
-        let mut written = 0;
-        for (index, record) in records {
-            if record == merged {
-                continue;
-            }
-            let journal = &self.journals[index];
-            let update = merged.clone();
-            match journal
-                .call(move |j| async move { j.write_record(&update).await })
-                .await
-            {
-                Ok(()) => written += 1,
-                Err(e) => {
-                    error!(mail = %id, trail = %journal.name, error = %e, "cannot write record")
-                }
-            }
-        }
-        written
     }
 
     /// Probes every target; returns true if at least one came back.

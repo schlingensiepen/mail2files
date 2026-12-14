@@ -20,6 +20,7 @@ probe_interval  = "1m"    # availability checks; a returning target triggers a p
 op_timeout      = "30s"   # timeout of a single target operation
 run_timeout     = "10m"   # upper bound of a whole pass
 on_startup      = true
+window          = "7d"    # mails checked against the targets in each pass ("all": every mail)
 
 # Targets are processed in this order. Trails come first by nature: a mail is
 # acknowledged once it is in the trails, all other targets follow.
@@ -39,12 +40,10 @@ name   = "scans"
 type   = "path"
 path   = "/mnt/share/scans"
 layout = "archive-{year}/[{date}] [{time}] [{seq}] {filename}"
-refill = "undelivered"     # default; deleted files are not restored
 
 [[target]]
 name     = "inbox"
 type     = "path"
 path     = "/srv/scans"
 filter   = ["pdf"]
-max_size = "10 GiB"        # oldest mails are removed above this size
-backfill = "30d"           # when added later, fill the last 30 days
+refill   = true            # default: the reconcile worker writes what is missing

@@ -12,12 +12,42 @@ API, including the plugin API in `mail2files::core`; patch releases
 tag. The configuration file format and the on-disk formats of the trails
 follow the same rule; incompatible changes are listed here.
 
-## [Unreleased]
+## [0.9.1] — 2026-12-14
+
+The trail becomes a plain folder of mails, and the reconcile worker keeps
+no state of its own: it compares the trails with the targets and writes
+what is missing.
+
+### Changed
+
+- Trail format: one flat file per mail,
+  `[YYYY-MM-DD] [HH-MM-SS] [NNNN] scan.eml`; no year folders, no JSON
+  records. Trails of older versions (`[YYYY-MM-DD] [HH-MM-SS] scan.eml`)
+  are read in place.
+- Reconcile: no receipts. For every mail in `reconcile.window` (default
+  7 days) each target is asked which files it lacks; those are written.
+  Files are recognised whatever sequence number their name carries, so
+  attachments stored by older versions count as present.
+- Target option `refill` is now `true` or `false`.
+- Plugin API: `Target::missing` replaces `Target::contains`; `Journal`
+  has no record methods any more; `MailId` can be a legacy id without
+  sequence number.
+
+### Added
+
+- `mail2files reconcile [--dry-run] [--all | --window <DURATION>]`:
+  one pass, or a dry run that lists every write it would do.
+- `reconcile.window`.
+
+### Removed
+
+- `import-trail` (old trails are read in place), `--reconcile-now` (use
+  `mail2files reconcile`), `backfill`, shrinking (`max_size`, `max_age`).
 
 ### Fixed
 
-- `install.sh` creates `/var/lib/mail2files`, so `import-trail` works
-  before the first start of the service.
+- `install.sh` creates `/var/lib/mail2files` before the first start.
+- README: `allow_ambiguous_layout` belongs to the `path` type.
 
 ## [0.9.0] — 2026-12-14
 

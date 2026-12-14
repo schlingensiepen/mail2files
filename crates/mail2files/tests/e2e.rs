@@ -14,7 +14,7 @@ use lettre::{
 };
 use mail2files::{
     builtin_registry,
-    core::{Config, MailRecord, Service},
+    core::{Config, Service},
 };
 
 struct Dirs {
@@ -170,22 +170,18 @@ async fn delivers_mail_to_trails_and_directory() {
     assert_eq!(fs::read(&pdf).unwrap(), b"%PDF-1.7 test");
 
     for trail in [&d.trail_a, &d.trail_b] {
-        let eml = trail.join(year).join(format!("{id}.eml"));
+        let eml = trail.join(format!(
+            "[{}] [{}] [{}] scan.eml",
+            &id[..10],
+            &id[11..19],
+            &id[20..]
+        ));
         // 250 is sent once min_trails have the mail; the other trail may
         // still be writing.
         wait_for(|| eml.exists()).await;
         assert!(fs::read(&eml).unwrap().windows(4).any(|w| w == b"Scan"));
-        let json = trail.join(year).join(format!("{id}.json"));
-        wait_for(|| {
-            fs::read(&json)
-                .ok()
-                .and_then(|b| serde_json::from_slice::<MailRecord>(&b).ok())
-                .is_some_and(|r| r.delivered_to("scans"))
-        })
-        .await;
-        let record: MailRecord = serde_json::from_slice(&fs::read(&json).unwrap()).unwrap();
-        assert_eq!(record.envelope.mail_from, "scanner@example.org");
-        assert_eq!(record.attachments[0].filename, "scan_0001.pdf");
+        wait_for(|| files(trail).len() == 1).await;
+        assert_eq!(files(trail).len(), 1, "nothing but the mail");
     }
     let _ = stop.send(());
     handle.await.unwrap();
@@ -251,9 +247,8 @@ async fn refills_directory_after_outage_and_keeps_counter() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn partially_present_mail_is_completed_by_refill() {
-    // H1: one of two attachments is lost (crash, full disk, user) and the
-    // receipt is missing: the refill must store the missing file, not
-    // treat the mail as present.
+    // H1: one of two attachments is lost (crash, full disk, user): the
+    // refill must store the missing file, not treat the mail as present.
     let d = dirs();
     let text = config_text(&d, "1 MiB");
     let (addr, stop, handle) = start(&text).await;
@@ -285,16 +280,6 @@ async fn partially_present_mail_is_completed_by_refill() {
         .find(|p| p.to_string_lossy().ends_with("two.pdf"))
         .unwrap();
     fs::remove_file(&lost).unwrap();
-    for trail in [&d.trail_a, &d.trail_b] {
-        for json in files(trail)
-            .into_iter()
-            .filter(|p| p.extension().is_some_and(|e| e == "json"))
-        {
-            let mut record: MailRecord = serde_json::from_slice(&fs::read(&json).unwrap()).unwrap();
-            record.receipts.clear();
-            fs::write(&json, serde_json::to_vec(&record).unwrap()).unwrap();
-        }
-    }
     let service = Service::build(Config::from_toml(&text).unwrap(), &builtin_registry())
         .await
         .unwrap();
@@ -313,7 +298,7 @@ fn cli(args: &[&str]) -> ExitCode {
 }
 
 #[test]
-fn cli_check_config_and_import() {
+fn cli_check_config_and_reconcile() {
     let d = dirs();
     let config = d.state.with_file_name("mail2files.toml");
     fs::write(&config, config_text(&d, "1 MiB")).unwrap();
@@ -331,32 +316,53 @@ fn cli_check_config_and_import() {
         ExitCode::from(2)
     );
 
-    let legacy = d.state.with_file_name("legacy");
-    fs::create_dir_all(&legacy).unwrap();
-    let raw = b"From: scanner@example.org\r\nTo: scans@example.org\r\nSubject: old\r\n\r\nbody\r\n";
-    fs::write(legacy.join("[2029-05-06] [08-09-10] scan.eml"), raw).unwrap();
-    fs::write(legacy.join("[2029-05-06] [08-09-10] scan2.eml"), raw).unwrap();
-    fs::write(legacy.join("notes.txt"), b"ignore").unwrap();
-    let l = legacy.to_str().unwrap();
-    assert_eq!(cli(&["--config", c, "import-trail", l]), ExitCode::SUCCESS);
-    for trail in [&d.trail_a, &d.trail_b] {
-        let names: Vec<String> = files(&trail.join("2029"))
-            .iter()
-            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(
-            names,
-            [
-                "2029-05-06_08-09-10_0000.eml",
-                "2029-05-06_08-09-10_0000.json",
-                "2029-05-06_08-09-10_0001.eml",
-                "2029-05-06_08-09-10_0001.json"
-            ]
-        );
-    }
-    // Imported mails are marked delivered: a reconcile pass delivers nothing.
-    assert_eq!(cli(&["--config", c, "--reconcile-now"]), ExitCode::SUCCESS);
-    assert!(files(&d.scans).is_empty());
-    // A second import finds everything present.
-    assert_eq!(cli(&["--config", c, "import-trail", l]), ExitCode::SUCCESS);
+    // An old trail file without sequence number, whose attachment the old
+    // version stored with its own number in the scans folder.
+    let raw = scan_mail(b"%PDF old").formatted();
+    fs::write(d.trail_a.join("[2025-05-06] [08-09-10] scan.eml"), &raw).unwrap();
+    fs::create_dir_all(d.scans.join("2025")).unwrap();
+    let old_file = d
+        .scans
+        .join("2025/[2025-05-06] [08-09-10] [0017] scan_0001.pdf");
+    fs::write(&old_file, b"%PDF old").unwrap();
+    fs::write(
+        d.trail_a.join("1760615412.M694844P356Q9.cronicle"),
+        b"ignored",
+    )
+    .unwrap();
+    // Dry run over everything: only the trail copy, nothing for the scans.
+    assert_eq!(
+        cli(&["--config", c, "reconcile", "--dry-run", "--all"]),
+        ExitCode::SUCCESS
+    );
+    assert_eq!(files(&d.trail_b).len(), 0, "dry run writes nothing");
+    assert_eq!(
+        cli(&["--config", c, "reconcile", "--all"]),
+        ExitCode::SUCCESS
+    );
+    assert!(d.trail_b.join("[2025-05-06] [08-09-10] scan.eml").exists());
+    assert_eq!(
+        files(&d.scans),
+        vec![old_file],
+        "recognised, not duplicated"
+    );
+    // The default window (7 days) does not reach back to 2025.
+    fs::remove_file(
+        d.scans
+            .join("2025/[2025-05-06] [08-09-10] [0017] scan_0001.pdf"),
+    )
+    .unwrap();
+    assert_eq!(cli(&["--config", c, "reconcile"]), ExitCode::SUCCESS);
+    assert!(files(&d.scans).is_empty(), "outside the window");
+    assert_eq!(
+        cli(&["--config", c, "reconcile", "--window", "all"]),
+        ExitCode::SUCCESS
+    );
+    assert_eq!(
+        files(&d.scans),
+        vec![
+            d.scans
+                .join("2025/[2025-05-06] [08-09-10] [0000] scan_0001.pdf")
+        ]
+    );
 }

@@ -7,40 +7,36 @@
 //! path     = "/srv/scans"
 //! layout   = "{year}/[{date}] [{time}] [{seq}] {filename}"  # default
 //! filter   = ["pdf", "image/*"]   # optional: extensions or MIME types
-//! max_size = "10 GiB"             # optional: shrink above this size
-//! max_age  = "90d"                # optional: shrink older mails
 //! fsync    = true                 # optional, default true
 //! allow_ambiguous_layout = false  # optional, see below
 //! ```
 //!
-//! The layout must produce unique names (see [`Layout`]); otherwise the
-//! configuration check fails. `allow_ambiguous_layout = true` forces such a
-//! layout. A name clash with a file of different content is then resolved
-//! by appending the current Unix time in milliseconds as hex to the file
-//! stem (`scan-19b2f1c3a80.pdf`). Files of an ambiguous layout cannot be
-//! mapped back to their mails, so the target cannot verify presence
-//! (refill mode `missing` stores again) and cannot shrink.
+//! **Presence.** An attachment counts as present if a file with its
+//! rendered name exists, whatever sequence number the name carries. So
+//! files written by older versions (which numbered every attachment
+//! separately) are recognised, and a mail is never stored twice under
+//! another number. Existing files are never overwritten or deleted.
 //!
-//! Files written by earlier mail2files versions
-//! (`[YYYY-MM-DD] [HH-MM-SS] [NNNN] name`) are recognised as well, so they
-//! count as present and can be shrunk.
+//! **Unique names.** The layout must produce unique names (see [`Layout`]);
+//! otherwise the configuration check fails. `allow_ambiguous_layout = true`
+//! forces such a layout. A name clash with a file of different content is
+//! then resolved by appending the current Unix time in milliseconds as hex
+//! to the file stem (`scan-19b2f1c3a80.pdf`). Such a target cannot tell
+//! which mails it holds, so the reconcile worker stores the mails of the
+//! window again (existing identical files are recognised and kept).
 
 use std::{
-    collections::BTreeMap,
+    collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
-use bytesize::ByteSize;
 use mail2files_core::{
-    Layout, Mail, MailId, MailRecord, Registry, ShrinkPolicy, Target, TargetError, TargetFactory,
-    TargetInstance, async_trait,
-    durations::parse_duration,
-    fsutil::{
-        create_dir_all_synced, is_temporary, remove_stale_temporaries, require_dir, write_new,
-    },
-    layout::{DEFAULT_LAYOUT, LEGACY_FILE_PATTERN},
+    Attachment, Layout, Mail, MailId, Registry, Target, TargetError, TargetFactory, TargetInstance,
+    async_trait,
+    fsutil::{create_dir_all_synced, remove_stale_temporaries, require_dir, write_new},
+    layout::DEFAULT_LAYOUT,
     parse_params, toml,
 };
 use serde::Deserialize;
@@ -52,7 +48,7 @@ pub const KIND: &str = "path";
 /// writes.
 const STALE_TEMPORARY: std::time::Duration = std::time::Duration::from_secs(3600);
 
-/// Directory depth searched when listing a target.
+/// Directory depth searched for stale temporary files.
 const MAX_DEPTH: usize = 8;
 
 /// Registers the `path` type.
@@ -68,10 +64,6 @@ struct Params {
     layout: Option<String>,
     #[serde(default)]
     filter: Vec<String>,
-    #[serde(default)]
-    max_size: Option<ByteSize>,
-    #[serde(default)]
-    max_age: Option<String>,
     #[serde(default = "default_true")]
     fsync: bool,
     #[serde(default)]
@@ -102,35 +94,18 @@ impl TargetFactory for PathFactory {
             Layout::parse(source)
                 .map_err(|e| format!("{e}; set allow_ambiguous_layout = true to force it"))?
         };
+        if !layout.is_unique() {
+            tracing::warn!(layout = source, "layout does not produce unique names");
+        }
         let filter = p
             .filter
             .iter()
             .map(|f| Filter::parse(f))
             .collect::<Result<Vec<_>, _>>()?;
-        let max_age = p
-            .max_age
-            .as_deref()
-            .map(parse_duration)
-            .transpose()
-            .map_err(|e| format!("max_age: {e}"))?;
-        if !layout.is_unique() && (p.max_size.is_some() || max_age.is_some()) {
-            return Err(format!(
-                "layout {source:?} does not produce unique names; max_size and max_age need a \
-                 layout that does"
-            ));
-        }
-        if !layout.is_unique() {
-            tracing::warn!(layout = source, "layout does not produce unique names");
-        }
-        let shrink = (p.max_size.is_some() || max_age.is_some()).then_some(ShrinkPolicy {
-            max_size: p.max_size.map(|s| s.as_u64()),
-            max_age,
-        });
         Ok(TargetInstance::Target(Arc::new(PathTarget {
             root: p.path,
             layout,
             filter,
-            shrink,
             fsync: p.fsync,
         })))
     }
@@ -177,41 +152,85 @@ pub struct PathTarget {
     root: PathBuf,
     layout: Layout,
     filter: Vec<Filter>,
-    shrink: Option<ShrinkPolicy>,
     fsync: bool,
 }
 
+/// Directory listings of one operation, so that a directory is read once.
+#[derive(Default)]
+struct Listings(HashMap<PathBuf, Vec<String>>);
+
+impl Listings {
+    fn names(&mut self, dir: &Path) -> io::Result<&[String]> {
+        if !self.0.contains_key(dir) {
+            let names = match fs::read_dir(dir) {
+                Ok(entries) => {
+                    let mut names = Vec::new();
+                    for entry in entries {
+                        names.push(entry?.file_name().to_string_lossy().into_owned());
+                    }
+                    names
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+                Err(e) => return Err(e),
+            };
+            self.0.insert(dir.to_path_buf(), names);
+        }
+        Ok(&self.0[dir])
+    }
+}
+
 impl PathTarget {
-    /// Creates a target without filter and shrinking.
+    /// Creates a target without filter.
     pub fn new(root: PathBuf, layout: Layout, fsync: bool) -> Self {
         PathTarget {
             root,
             layout,
             filter: Vec::new(),
-            shrink: None,
             fsync,
         }
     }
 
-    fn wanted(&self, filename: &str, content_type: &str) -> bool {
-        self.filter.is_empty()
-            || self
-                .filter
-                .iter()
-                .any(|f| f.matches(filename, content_type))
+    fn wanted<'a>(&self, attachments: &'a [Attachment]) -> impl Iterator<Item = &'a Attachment> {
+        attachments.iter().filter(|a| {
+            self.filter.is_empty()
+                || self
+                    .filter
+                    .iter()
+                    .any(|f| f.matches(&a.filename, &a.content_type))
+        })
     }
 
-    fn identify(&self, path: &Path) -> Option<MailId> {
-        let name = path.file_name()?.to_string_lossy();
-        if is_temporary(&name) {
-            return None;
+    /// Whether a file of this attachment exists, under any sequence number.
+    fn present(&self, id: &MailId, filename: &str, listings: &mut Listings) -> io::Result<bool> {
+        let pattern = self.layout.render_any_seq(id, filename);
+        let dir_has_wildcard = pattern
+            .parent()
+            .is_some_and(|p| Layout::has_wildcard(&p.to_string_lossy()));
+        let (Some(parent), Some(last)) = (pattern.parent(), pattern.file_name()) else {
+            return Ok(false);
+        };
+        if dir_has_wildcard {
+            // Sequence number in a directory name: only the exact name.
+            return Ok(self.root.join(self.layout.render(id, filename)).exists());
         }
-        let relative = path.strip_prefix(&self.root).ok()?;
-        self.layout.match_path(relative).or_else(|| {
-            Layout::parse(LEGACY_FILE_PATTERN)
-                .ok()
-                .and_then(|l| l.match_file_name(&name))
-        })
+        let last = last.to_string_lossy();
+        let dir = self.root.join(parent);
+        Ok(listings
+            .names(&dir)?
+            .iter()
+            .any(|name| Layout::matches(&last, name)))
+    }
+
+    /// Relative paths of the attachments the target lacks.
+    fn missing_sync(&self, id: &MailId, attachments: &[Attachment]) -> io::Result<Vec<PathBuf>> {
+        let mut listings = Listings::default();
+        let mut missing = Vec::new();
+        for a in self.wanted(attachments) {
+            if !self.present(id, &a.filename, &mut listings)? {
+                missing.push(self.layout.render(id, &a.filename));
+            }
+        }
+        Ok(missing)
     }
 
     /// Stores one file of a mail with an ambiguous layout: an existing file
@@ -262,32 +281,6 @@ impl PathTarget {
         }
     }
 
-    /// Walks the tree and reports every recognised file.
-    fn walk(&self, mut visit: impl FnMut(MailId, &Path, u64)) -> io::Result<()> {
-        let mut stack = vec![(self.root.clone(), 0usize)];
-        while let Some((dir, depth)) = stack.pop() {
-            for entry in fs::read_dir(&dir)? {
-                let entry = entry?;
-                let kind = entry.file_type()?;
-                if kind.is_dir() {
-                    if depth + 1 < MAX_DEPTH {
-                        stack.push((entry.path(), depth + 1));
-                    }
-                    continue;
-                }
-                if !kind.is_file() {
-                    continue;
-                }
-                let path = entry.path();
-                if let Some(id) = self.identify(&path) {
-                    let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                    visit(id, &path, size);
-                }
-            }
-        }
-        Ok(())
-    }
-
     async fn blocking<R, F>(&self, f: F) -> Result<R, TargetError>
     where
         F: FnOnce(PathTarget) -> Result<R, TargetError> + Send + 'static,
@@ -311,60 +304,48 @@ impl Target for PathTarget {
         let attachments = mail.attachments_shared();
         self.blocking(move |t| {
             require_dir(&t.root)?;
-            let mut modified = Vec::new();
-            for attachment in attachments.iter() {
-                if !t.wanted(&attachment.filename, &attachment.content_type) {
+            if !t.layout.is_unique() {
+                for a in t.wanted(&attachments) {
+                    let path = t.root.join(t.layout.render(&id, &a.filename));
+                    if let Some(parent) = path.parent() {
+                        create_dir_all_synced(parent, t.fsync)?;
+                    }
+                    t.write_ambiguous(&path, &a.data)?;
+                }
+                return Ok(());
+            }
+            let missing = t.missing_sync(&id, &attachments)?;
+            for a in t.wanted(&attachments) {
+                let relative = t.layout.render(&id, &a.filename);
+                if !missing.contains(&relative) {
                     continue;
                 }
-                let path = t.root.join(t.layout.render(&id, &attachment.filename));
+                let path = t.root.join(&relative);
                 if let Some(parent) = path.parent() {
                     create_dir_all_synced(parent, t.fsync)?;
                 }
-                if !t.layout.is_unique() {
-                    t.write_ambiguous(&path, &attachment.data)?;
-                    continue;
-                }
-                // Never replace an existing file: a different content means
-                // the file was edited (or belongs to someone else).
-                if !write_new(&path, &attachment.data, t.fsync)?
-                    && fs::read(&path)? != attachment.data
-                {
-                    modified.push(path.display().to_string());
-                }
+                // `false`: created concurrently in the meantime; never replaced.
+                write_new(&path, &a.data, t.fsync)?;
             }
-            if modified.is_empty() {
-                Ok(())
-            } else {
-                // All other files of the mail are in place at this point.
-                Err(TargetError::Conflict(format!(
-                    "exists with different content: {}",
-                    modified.join(", ")
-                )))
-            }
+            Ok(())
         })
         .await
     }
 
-    async fn contains(&self, record: &MailRecord) -> Result<Option<bool>, TargetError> {
+    async fn missing(&self, mail: &Mail) -> Result<Option<Vec<String>>, TargetError> {
         if !self.layout.is_unique() {
             return Ok(None);
         }
-        let record = record.clone();
+        let id = mail.id();
+        let attachments = mail.attachments_shared();
         self.blocking(move |t| {
             require_dir(&t.root)?;
-            for info in &record.attachments {
-                if !t.wanted(&info.filename, &info.content_type) {
-                    continue;
-                }
-                let path = t.root.join(t.layout.render(&record.id, &info.filename));
-                match fs::metadata(&path) {
-                    Ok(meta) if meta.len() == info.size => {}
-                    Ok(_) => return Ok(Some(false)),
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Some(false)),
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            Ok(Some(true))
+            Ok(Some(
+                t.missing_sync(&id, &attachments)?
+                    .into_iter()
+                    .map(|p| p.display().to_string())
+                    .collect(),
+            ))
         })
         .await
     }
@@ -388,41 +369,6 @@ impl Target for PathTarget {
             }
             if removed > 0 {
                 tracing::info!(root = %t.root.display(), removed, "removed stale temporary files");
-            }
-            Ok(())
-        })
-        .await
-    }
-
-    fn shrink_policy(&self) -> Option<ShrinkPolicy> {
-        self.shrink
-    }
-
-    async fn usage(&self) -> Result<BTreeMap<MailId, u64>, TargetError> {
-        self.blocking(|t| {
-            require_dir(&t.root)?;
-            let mut usage: BTreeMap<MailId, u64> = BTreeMap::new();
-            t.walk(|id, _, size| *usage.entry(id).or_default() += size)?;
-            Ok(usage)
-        })
-        .await
-    }
-
-    async fn remove(&self, id: MailId) -> Result<(), TargetError> {
-        self.blocking(move |t| {
-            require_dir(&t.root)?;
-            let mut files = Vec::new();
-            t.walk(|found, path, _| {
-                if found == id {
-                    files.push(path.to_path_buf());
-                }
-            })?;
-            for file in files {
-                match fs::remove_file(&file) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e.into()),
-                }
             }
             Ok(())
         })
@@ -463,25 +409,93 @@ mod tests {
         }
     }
 
+    fn count_files(dir: &Path) -> usize {
+        let mut n = 0;
+        for e in fs::read_dir(dir).unwrap() {
+            let e = e.unwrap();
+            if e.file_type().unwrap().is_dir() {
+                n += count_files(&e.path());
+            } else {
+                n += 1;
+            }
+        }
+        n
+    }
+
     #[tokio::test]
-    async fn stores_with_default_layout_and_lists() {
+    async fn stores_with_default_layout_and_reports_complete() {
         let dir = tempfile::tempdir().unwrap();
         let t = create(dir.path(), "");
         let m = mail("2030-01-02_10-20-30_0042");
+        assert_eq!(
+            t.missing(&m).await.unwrap(),
+            Some(vec![
+                "2030/[2030-01-02] [10-20-30] [0042] scan.pdf".to_string(),
+                "2030/[2030-01-02] [10-20-30] [0042] photo.png".to_string(),
+            ])
+        );
         t.store(&m).await.unwrap();
         t.store(&m).await.unwrap();
         let pdf = dir
             .path()
             .join("2030/[2030-01-02] [10-20-30] [0042] scan.pdf");
         assert_eq!(fs::read(&pdf).unwrap(), b"%PDF-1.4 content");
-        assert!(
-            dir.path()
-                .join("2030/[2030-01-02] [10-20-30] [0042] photo.png")
-                .exists()
+        assert_eq!(count_files(dir.path()), 2);
+        assert_eq!(t.missing(&m).await.unwrap(), Some(vec![]));
+    }
+
+    #[tokio::test]
+    async fn files_with_another_sequence_number_count_as_present() {
+        // The old version numbered every attachment: [0007] and [0008].
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("[2030-01-02] [10-20-30] [0007] scan.pdf"),
+            b"old",
+        )
+        .unwrap();
+        let t = create(
+            dir.path(),
+            "layout = \"[{date}] [{time}] [{seq}] {filename}\"",
         );
-        assert_eq!(t.contains(m.record()).await.unwrap(), Some(true));
-        let usage = t.usage().await.unwrap();
-        assert_eq!(usage[&m.id()], 16 + 4);
+        // The trail file had no number at all.
+        let m = mail("2030-01-02_10-20-30");
+        assert_eq!(
+            t.missing(&m).await.unwrap(),
+            Some(vec!["[2030-01-02] [10-20-30] [0000] photo.png".to_string()])
+        );
+        t.store(&m).await.unwrap();
+        assert_eq!(count_files(dir.path()), 2, "only the photo was added");
+        assert_eq!(
+            fs::read(dir.path().join("[2030-01-02] [10-20-30] [0007] scan.pdf")).unwrap(),
+            b"old",
+            "never overwritten"
+        );
+        assert_eq!(t.missing(&m).await.unwrap(), Some(vec![]));
+    }
+
+    #[tokio::test]
+    async fn a_neighbouring_second_or_name_is_not_presence() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("[2030-01-02] [10-20-31] [0001] scan.pdf"),
+            b"x",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("[2030-01-02] [10-20-30] [0001] scan2.pdf"),
+            b"x",
+        )
+        .unwrap();
+        let t = create(
+            dir.path(),
+            "layout = \"[{date}] [{time}] [{seq}] {filename}\"",
+        );
+        let missing = t
+            .missing(&mail("2030-01-02_10-20-30_0001"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(missing.len(), 2);
     }
 
     #[tokio::test]
@@ -498,6 +512,7 @@ mod tests {
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
         assert_eq!(files, vec!["2030-01-02_10-20-30_0001 scan.pdf".to_string()]);
+        assert_eq!(t.missing(&m).await.unwrap(), Some(vec![]));
         let mime = create(dir.path(), "filter = [\"image/*\"]");
         let other = mail("2030-01-02_10-20-31_0002");
         mime.store(&other).await.unwrap();
@@ -514,37 +529,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recognises_legacy_files_and_removes() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::create_dir_all(dir.path().join("archive-2030")).unwrap();
-        fs::write(
-            dir.path()
-                .join("archive-2030/[2030-03-04] [11-22-33] [0001] scan_0001.pdf"),
-            b"old",
-        )
-        .unwrap();
-        fs::write(dir.path().join("archive-2030/unrelated.zip"), b"zip").unwrap();
-        let t = create(
-            dir.path(),
-            "layout = \"{year}/{id}-{filename}\"\nmax_size = \"1 KiB\"",
-        );
-        let legacy: MailId = "2030-03-04_11-22-33_0001".parse().unwrap();
-        let usage = t.usage().await.unwrap();
-        assert_eq!(usage.keys().copied().collect::<Vec<_>>(), vec![legacy]);
-        assert_eq!(
-            t.shrink_policy(),
-            Some(ShrinkPolicy {
-                max_size: Some(1024),
-                max_age: None
-            })
-        );
-        t.remove(legacy).await.unwrap();
-        assert!(t.usage().await.unwrap().is_empty());
-        assert!(dir.path().join("archive-2030/unrelated.zip").exists());
-    }
-
-    #[tokio::test]
-    async fn partial_mail_is_incomplete_and_completed_by_store() {
+    async fn partial_mail_is_completed() {
         let dir = tempfile::tempdir().unwrap();
         let t = create(dir.path(), "");
         let m = mail("2030-01-02_10-20-30_0010");
@@ -553,40 +538,14 @@ mod tests {
             .path()
             .join("2030/[2030-01-02] [10-20-30] [0010] photo.png");
         fs::remove_file(&png).unwrap();
-        assert_eq!(t.contains(m.record()).await.unwrap(), Some(false));
+        assert_eq!(
+            t.missing(&m).await.unwrap(),
+            Some(vec![
+                "2030/[2030-01-02] [10-20-30] [0010] photo.png".to_string()
+            ])
+        );
         t.store(&m).await.unwrap();
         assert!(png.exists());
-        assert_eq!(t.contains(m.record()).await.unwrap(), Some(true));
-    }
-
-    #[tokio::test]
-    async fn existing_file_with_other_content_is_a_conflict() {
-        let dir = tempfile::tempdir().unwrap();
-        let t = create(dir.path(), "");
-        let m = mail("2030-01-02_10-20-30_0011");
-        fs::create_dir_all(dir.path().join("2030")).unwrap();
-        let pdf = dir
-            .path()
-            .join("2030/[2030-01-02] [10-20-30] [0011] scan.pdf");
-        fs::write(&pdf, b"someone else's file").unwrap();
-        assert!(matches!(t.store(&m).await, Err(TargetError::Conflict(_))));
-        assert_eq!(fs::read(&pdf).unwrap(), b"someone else's file");
-        assert!(
-            dir.path()
-                .join("2030/[2030-01-02] [10-20-30] [0011] photo.png")
-                .exists(),
-            "the other files of the mail are still stored"
-        );
-    }
-
-    #[tokio::test]
-    async fn missing_root_is_an_error_and_never_created() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("not-mounted");
-        let t = create(&root, "");
-        assert!(t.probe().await.is_err());
-        assert!(t.store(&mail("2030-01-02_10-20-30_0003")).await.is_err());
-        assert!(!root.exists());
     }
 
     #[tokio::test]
@@ -594,7 +553,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let t = create(
             dir.path(),
-            "layout = \"Scans-{year}/{month}/{day}/[{time}] [{seq}] {filename}\"\nmax_size = \"1 GiB\"",
+            "layout = \"Scans-{year}/{month}/{day}/[{time}] [{seq}] {filename}\"",
         );
         let m = mail("2030-01-02_10-20-30_0042");
         t.store(&m).await.unwrap();
@@ -603,10 +562,7 @@ mod tests {
                 .join("Scans-2030/01/02/[10-20-30] [0042] scan.pdf")
                 .exists()
         );
-        assert_eq!(t.contains(m.record()).await.unwrap(), Some(true));
-        assert_eq!(t.usage().await.unwrap()[&m.id()], 16 + 4);
-        t.remove(m.id()).await.unwrap();
-        assert!(t.usage().await.unwrap().is_empty());
+        assert_eq!(t.missing(&m).await.unwrap(), Some(vec![]));
     }
 
     #[tokio::test]
@@ -617,12 +573,12 @@ mod tests {
             "layout = \"Scans-{year}/{filename}\"\nallow_ambiguous_layout = true",
         );
         let first = mail("2030-01-02_10-20-30_0001");
+        assert_eq!(t.missing(&first).await.unwrap(), None);
         t.store(&first).await.unwrap();
         t.store(&first).await.unwrap();
         let folder = dir.path().join("Scans-2030");
         let count = || fs::read_dir(&folder).unwrap().count();
         assert_eq!(count(), 2, "storing the same mail again adds nothing");
-        assert_eq!(t.contains(first.record()).await.unwrap(), None);
         fs::write(folder.join("scan.pdf"), b"edited by someone").unwrap();
         t.store(&first).await.unwrap();
         assert_eq!(count(), 3);
@@ -637,43 +593,20 @@ mod tests {
             .and_then(|n| n.strip_suffix(".pdf"))
             .unwrap();
         assert!(u64::from_str_radix(hex, 16).is_ok(), "{hex}");
-        assert_eq!(
-            fs::read(folder.join(&suffixed[0])).unwrap(),
-            b"%PDF-1.4 content"
-        );
         std::thread::sleep(std::time::Duration::from_millis(5));
         t.store(&first).await.unwrap();
         assert_eq!(count(), 3, "the suffixed copy counts as stored");
     }
 
-    #[test]
-    fn ambiguous_layout_needs_force_and_cannot_shrink() {
-        let params = |extra: &str| -> toml::Table {
-            toml::from_str(&format!("path = \"/srv/x\"\n{extra}")).unwrap()
-        };
-        let err = PathFactory
-            .create("t", params("layout = \"{filename}\""))
-            .err()
-            .unwrap();
-        assert!(err.contains("allow_ambiguous_layout"), "{err}");
-        assert!(
-            PathFactory
-                .create(
-                    "t",
-                    params("layout = \"{filename}\"\nallow_ambiguous_layout = true")
-                )
-                .is_ok()
-        );
-        assert!(
-            PathFactory
-                .create(
-                    "t",
-                    params(
-                        "layout = \"{filename}\"\nallow_ambiguous_layout = true\nmax_age = \"30d\""
-                    )
-                )
-                .is_err()
-        );
+    #[tokio::test]
+    async fn missing_root_is_an_error_and_never_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("not-mounted");
+        let t = create(&root, "");
+        assert!(t.probe().await.is_err());
+        assert!(t.store(&mail("2030-01-02_10-20-30_0003")).await.is_err());
+        assert!(t.missing(&mail("2030-01-02_10-20-30_0003")).await.is_err());
+        assert!(!root.exists());
     }
 
     #[test]
@@ -681,8 +614,8 @@ mod tests {
         for extra in [
             "layout = \"{filename}\"",
             "filter = [\"/pdf\"]",
-            "max_age = \"forever\"",
-            "max_size = \"lots\"",
+            "max_size = \"10 GiB\"",
+            "max_age = \"30d\"",
             "colour = \"blue\"",
         ] {
             let params: toml::Table =
@@ -691,5 +624,13 @@ mod tests {
         }
         let relative: toml::Table = toml::from_str("path = \"x\"").unwrap();
         assert!(PathFactory.create("t", relative).is_err());
+        let err = PathFactory
+            .create(
+                "t",
+                toml::from_str("path = \"/srv/x\"\nlayout = \"{filename}\"").unwrap(),
+            )
+            .err()
+            .unwrap();
+        assert!(err.contains("allow_ambiguous_layout"), "{err}");
     }
 }

@@ -2,10 +2,9 @@
 
 use std::{
     collections::BTreeSet,
-    fmt, fs,
+    fs,
     net::SocketAddr,
     path::{Path, PathBuf},
-    str::FromStr,
     time::Duration,
 };
 
@@ -148,86 +147,38 @@ pub struct ReconcileConfig {
     /// these slots, never other targets. Default 4.
     #[serde(default = "default_max_pending")]
     pub max_pending_per_target: usize,
+    /// Only mails of this age or younger are checked against the targets
+    /// in a regular pass (`"all"`: every mail in the trails). Default 7 days.
+    #[serde(default = "default_window", deserialize_with = "deserialize_window")]
+    pub window: Option<Duration>,
 }
 
-/// How the reconcile worker fills a target from the trails.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum RefillMode {
-    /// Deliver every mail the target has not confirmed yet. Files removed
-    /// from the target later are not restored.
-    #[default]
-    Undelivered,
-    /// Deliver every mail missing from the target's inventory, even if it
-    /// was delivered before and removed since (unless removed by shrinking).
-    Missing,
-    /// Never refill.
-    None,
-}
-
-impl FromStr for RefillMode {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "undelivered" => Ok(RefillMode::Undelivered),
-            "missing" => Ok(RefillMode::Missing),
-            "none" => Ok(RefillMode::None),
-            other => Err(format!(
-                "invalid refill mode {other:?} (expected undelivered, missing or none)"
-            )),
-        }
+/// Parses a window: a duration such as `"7d"`, or `"all"`.
+pub fn parse_window(text: &str) -> Result<Option<Duration>, String> {
+    match text.trim() {
+        "all" => Ok(None),
+        other => durations::parse_duration(other)
+            .map(Some)
+            .map_err(|e| format!("invalid window {other:?}: {e} (or use \"all\")")),
     }
 }
 
-impl fmt::Display for RefillMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            RefillMode::Undelivered => "undelivered",
-            RefillMode::Missing => "missing",
-            RefillMode::None => "none",
-        })
-    }
-}
-
-/// How far back a target is filled, relative to when it was first
-/// configured.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Backfill {
-    /// Only mails received after the target was added.
-    #[default]
-    None,
-    /// Mails received up to this long before the target was added.
-    Window(Duration),
-    /// Every mail in the trails.
-    All,
-}
-
-impl FromStr for Backfill {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "none" => Ok(Backfill::None),
-            "all" => Ok(Backfill::All),
-            other => durations::parse_duration(other)
-                .map(Backfill::Window)
-                .map_err(|e| format!("invalid backfill {other:?}: {e} (or use none / all)")),
-        }
-    }
+fn deserialize_window<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {
+    let text = String::deserialize(d)?;
+    parse_window(&text).map_err(de::Error::custom)
 }
 
 /// One `[[target]]` entry: the common keys plus the type-specific
 /// parameters, which the target type validates itself.
 #[derive(Debug, Clone)]
 pub struct TargetConfig {
-    /// Unique name; receipts refer to it, so do not rename lightly.
+    /// Unique name.
     pub name: String,
     /// Target type, e.g. `trail` or `path`.
     pub kind: String,
-    /// Refill mode (not allowed for trails).
-    pub refill: Option<RefillMode>,
-    /// Backfill (not allowed for trails).
-    pub backfill: Option<Backfill>,
+    /// Whether the reconcile worker fills this target from the trails
+    /// (default `true`; not allowed for trails).
+    pub refill: Option<bool>,
     /// Remaining, type-specific keys.
     pub params: toml::Table,
 }
@@ -248,19 +199,25 @@ impl<'de> Deserialize<'de> for TargetConfig {
         let name = take_str("name")?.ok_or_else(|| de::Error::missing_field("name"))?;
         let kind = take_str("type")?
             .ok_or_else(|| de::Error::custom(format!("target {name:?}: missing field `type`")))?;
-        let refill = take_str("refill")?
-            .map(|s| s.parse())
-            .transpose()
-            .map_err(|e: String| de::Error::custom(format!("target {name:?}: {e}")))?;
-        let backfill = take_str("backfill")?
-            .map(|s| s.parse())
-            .transpose()
-            .map_err(|e: String| de::Error::custom(format!("target {name:?}: {e}")))?;
+        let refill = match table.remove("refill") {
+            None => None,
+            Some(toml::Value::Boolean(b)) => Some(b),
+            Some(other) => {
+                return Err(de::Error::custom(format!(
+                    "target {name:?}: refill must be true or false, got {}",
+                    other.type_str()
+                )));
+            }
+        };
+        if table.contains_key("backfill") {
+            return Err(de::Error::custom(format!(
+                "target {name:?}: backfill was removed; reconcile.window decides which mails are checked"
+            )));
+        }
         Ok(TargetConfig {
             name,
             kind,
             refill,
-            backfill,
             params: table,
         })
     }
@@ -314,6 +271,9 @@ fn default_true() -> bool {
 fn default_max_pending() -> usize {
     4
 }
+fn default_window() -> Option<Duration> {
+    Some(Duration::from_secs(7 * 86_400))
+}
 
 impl Default for ServerConfig {
     fn default() -> Self {
@@ -349,6 +309,7 @@ impl Default for ReconcileConfig {
             run_timeout: default_run_timeout(),
             on_startup: true,
             max_pending_per_target: default_max_pending(),
+            window: default_window(),
         }
     }
 }
@@ -552,9 +513,8 @@ path = "/srv/trail"
 name = "scans"
 type = "path"
 path = "/srv/scans"
-refill = "missing"
-backfill = "30d"
-max_size = "10 GiB"
+refill = false
+layout = "{id} {filename}"
 "#;
 
     #[test]
@@ -569,13 +529,22 @@ max_size = "10 GiB"
         assert_eq!(c.targets.len(), 2);
         let scans = &c.targets[1];
         assert_eq!(scans.kind, "path");
-        assert_eq!(scans.refill, Some(RefillMode::Missing));
-        assert_eq!(
-            scans.backfill,
-            Some(Backfill::Window(Duration::from_secs(30 * 86_400)))
-        );
-        assert!(scans.params.contains_key("max_size"));
+        assert_eq!(scans.refill, Some(false));
+        assert_eq!(c.reconcile.window, Some(Duration::from_secs(7 * 86_400)));
+        assert!(scans.params.contains_key("layout"));
         assert!(!scans.params.contains_key("name"));
+    }
+
+    #[test]
+    fn window_all_or_duration() {
+        let all = Config::from_toml("[reconcile]\nwindow = \"all\"\n").unwrap();
+        assert_eq!(all.reconcile.window, None);
+        let days = Config::from_toml("[reconcile]\nwindow = \"30d\"\n").unwrap();
+        assert_eq!(
+            days.reconcile.window,
+            Some(Duration::from_secs(30 * 86_400))
+        );
+        assert!(Config::from_toml("[reconcile]\nwindow = \"ever\"\n").is_err());
     }
 
     #[test]
@@ -589,16 +558,12 @@ max_size = "10 GiB"
         assert!(Config::from_toml("[[target]]\ntype = \"trail\"\n").is_err());
         assert!(Config::from_toml("[[target]]\nname = \"a\"\n").is_err());
         assert!(
-            Config::from_toml(
-                "[[target]]\nname = \"a\"\ntype = \"path\"\nrefill = \"sometimes\"\n"
-            )
-            .is_err()
+            Config::from_toml("[[target]]\nname = \"a\"\ntype = \"path\"\nrefill = \"missing\"\n")
+                .is_err()
         );
         assert!(
-            Config::from_toml(
-                "[[target]]\nname = \"a\"\ntype = \"path\"\nbackfill = \"yesterday\"\n"
-            )
-            .is_err()
+            Config::from_toml("[[target]]\nname = \"a\"\ntype = \"path\"\nbackfill = \"30d\"\n")
+                .is_err()
         );
     }
 

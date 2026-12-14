@@ -8,7 +8,7 @@ use std::{
 };
 
 use clap::{Parser, Subcommand};
-use mail2files_core::{Config, Registry, Service};
+use mail2files_core::{Config, ReconcileOptions, ReconcileReport, Registry, Service};
 use tracing::{error, info};
 
 /// Exit code for configuration errors.
@@ -34,17 +34,9 @@ struct Cli {
     #[arg(long)]
     check_config: bool,
 
-    /// Run one reconcile pass and exit.
-    #[arg(long, conflicts_with = "check_config")]
-    reconcile_now: bool,
-
     /// Override `server.listen`.
     #[arg(long)]
     listen: Option<SocketAddr>,
-
-    /// Allow `import-trail` as root (its files then belong to root).
-    #[arg(long)]
-    allow_root: bool,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -52,15 +44,18 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Import a trail written by an older mail2files version
-    /// (`[YYYY-MM-DD] [HH-MM-SS] scan.eml` files) into the configured trails.
-    ImportTrail {
-        /// Directory with the old `.eml` files.
-        dir: PathBuf,
-        /// Do not mark the imported mails as delivered to the other targets.
-        /// Without this flag they are marked, so they are not delivered again.
+    /// Run one reconcile pass and exit: trails fill each other, every
+    /// target gets what it lacks of the mails in the window.
+    Reconcile {
+        /// Only list what would be written; change nothing.
         #[arg(long)]
-        no_mark_delivered: bool,
+        dry_run: bool,
+        /// Check every mail in the trails instead of the configured window.
+        #[arg(long, conflicts_with = "window")]
+        all: bool,
+        /// Check the mails of this age or younger (for example `30d`).
+        #[arg(long)]
+        window: Option<String>,
     },
 }
 
@@ -122,16 +117,30 @@ pub fn main_from(registry: Registry, args: impl IntoIterator<Item = OsString>) -
     runtime.block_on(run(cli, config, registry))
 }
 
-/// Whether the effective user is root (Linux: from `/proc/self/status`).
-fn running_as_root() -> bool {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find_map(|l| l.strip_prefix("Uid:"))
-                .and_then(|l| l.split_whitespace().nth(1).map(|e| e == "0"))
-        })
-        .unwrap_or(false)
+fn print_report(report: &ReconcileReport, dry_run: bool) {
+    let verb = if dry_run { "would write" } else { "wrote" };
+    for w in &report.writes {
+        println!("{verb}\t{}\t{}\t{}", w.target, w.mail, w.item);
+    }
+    println!(
+        "{}mails in trails {}, checked {}, complete {}, {} {} (into targets {}, trail copies {}), \
+         unparsable {}, failed {}{}",
+        if dry_run { "dry run: " } else { "" },
+        report.mails,
+        report.checked,
+        report.complete,
+        verb,
+        report.writes.len(),
+        report.delivered,
+        report.copied_between_trails,
+        report.unparsable,
+        report.failed_mails,
+        if report.failed_targets.is_empty() {
+            String::new()
+        } else {
+            format!(", failed targets: {}", report.failed_targets.join(", "))
+        }
+    );
 }
 
 fn load(path: &Path) -> Result<Config, ExitCode> {
@@ -185,51 +194,30 @@ async fn run(cli: Cli, config: Config, registry: Registry) -> ExitCode {
         }
     };
 
-    if let Some(Command::ImportTrail {
-        dir,
-        no_mark_delivered,
+    if let Some(Command::Reconcile {
+        dry_run,
+        all,
+        window,
     }) = cli.command
     {
-        if running_as_root() && !cli.allow_root {
-            eprintln!(
-                "import-trail creates trail files owned by the user running it; run it as the \
-                 service user, for example `runuser -u mail2files -- mail2files import-trail …` \
-                 (or pass --allow-root)"
-            );
-            return ExitCode::from(EXIT_CONFIG);
-        }
-        return match service.import_legacy_trail(&dir, !no_mark_delivered).await {
-            Ok(report) => {
-                println!(
-                    "imported {}, already present {}, failed {}, unrecognised {}",
-                    report.imported,
-                    report.skipped,
-                    report.failed.len(),
-                    report.unrecognised.len()
-                );
-                for path in &report.unrecognised {
-                    eprintln!("unrecognised, not imported: {}", path.display());
-                }
-                for (path, reason) in &report.failed {
-                    eprintln!("failed: {}: {reason}", path.display());
-                }
-                if report.failed.is_empty() {
-                    ExitCode::SUCCESS
-                } else {
-                    ExitCode::from(EXIT_FAILURE)
+        let window = if all {
+            None
+        } else if let Some(text) = window {
+            match mail2files_core::config::parse_window(&text) {
+                Ok(w) => w,
+                Err(e) => {
+                    eprintln!("--window: {e}");
+                    return ExitCode::from(EXIT_CONFIG);
                 }
             }
-            Err(e) => {
-                eprintln!("import failed: {e}");
-                ExitCode::from(EXIT_FAILURE)
-            }
+        } else {
+            service.config().reconcile.window
         };
-    }
-
-    if cli.reconcile_now {
-        let report = service.reconcile_now().await;
-        println!("{report:#?}");
-        return if report.failed_targets.is_empty() {
+        let report = service
+            .reconcile(ReconcileOptions { window, dry_run })
+            .await;
+        print_report(&report, dry_run);
+        return if report.failed_targets.is_empty() && report.failed_mails == 0 {
             ExitCode::SUCCESS
         } else {
             ExitCode::from(EXIT_FAILURE)

@@ -11,9 +11,8 @@ use crate::{
     counter::SeqCounter,
     engine::{Engine, SinkSlot, Slot},
     mail::SEQ_MODULO,
-    reconcile::{ReconcileReport, run_prober, run_worker},
+    reconcile::{ReconcileOptions, ReconcileReport, run_prober, run_worker},
     smtp::{SmtpSettings, serve},
-    state,
     target::{Journal, Registry, Target, TargetInstance},
 };
 
@@ -39,9 +38,9 @@ fn build_targets(config: &Config, registry: &Registry) -> Result<Built, ConfigEr
                 known.join(", ")
             ))
         })?;
-        if factory.is_journal() && (target.refill.is_some() || target.backfill.is_some()) {
+        if factory.is_journal() && target.refill.is_some() {
             return Err(ConfigError::Invalid(format!(
-                "target {:?}: trails always replicate everything; refill and backfill are not allowed",
+                "target {:?}: trails always replicate everything; refill is not allowed",
                 target.name
             )));
         }
@@ -100,24 +99,11 @@ impl Service {
             .map(|(name, j)| Arc::new(Slot::new(name, j, rc.op_timeout, rc.max_pending_per_target)))
             .collect();
 
-        let sink_names: Vec<String> = built
-            .sinks
-            .iter()
-            .map(|(i, _)| config.targets[*i].name.clone())
-            .collect();
-        let first_seen =
-            state::first_seen(&state_dir, &sink_names, Timestamp::now()).map_err(|source| {
-                ConfigError::Io {
-                    path: state_dir.join("targets.json"),
-                    source,
-                }
-            })?;
         let sinks: Vec<Arc<SinkSlot>> = built
             .sinks
             .into_iter()
             .map(|(index, target)| {
                 let cfg = &config.targets[index];
-                let shrink = target.shrink_policy();
                 Arc::new(SinkSlot {
                     slot: Slot::new(
                         cfg.name.clone(),
@@ -125,10 +111,7 @@ impl Service {
                         rc.op_timeout,
                         rc.max_pending_per_target,
                     ),
-                    refill: cfg.refill.unwrap_or_default(),
-                    backfill: cfg.backfill.unwrap_or_default(),
-                    first_seen: first_seen[&cfg.name],
-                    shrink,
+                    refill: cfg.refill.unwrap_or(true),
                 })
             })
             .collect();
@@ -144,14 +127,8 @@ impl Service {
                 path: counter_path.clone(),
                 source,
             })?;
-        if sinks.iter().any(|s| s.shrink.is_some()) && sinks.iter().all(|s| s.shrink.is_some()) {
-            warn!(
-                "every target shrinks; shrinking only removes mails confirmed by a target that \
-                 does not shrink, so nothing will be removed"
-            );
-        }
         if Timestamp::now() < "2024-01-01T00:00:00Z".parse::<Timestamp>().expect("valid") {
-            warn!("the system clock looks wrong; ids and backfill depend on it");
+            warn!("the system clock looks wrong; ids and file names depend on it");
         }
         let engine = Arc::new(Engine::new(
             journals,
@@ -159,7 +136,6 @@ impl Service {
             counter,
             config.acceptance.min_trails,
             rc.op_timeout,
-            rc.run_timeout,
             state_dir.clone(),
         ));
         Ok(Service { config, engine })
@@ -171,13 +147,24 @@ impl Service {
     }
 
     /// The shared engine (acceptance, delivery, reconcile).
+    #[cfg(test)]
     pub(crate) fn engine(&self) -> &Arc<Engine> {
         &self.engine
     }
 
-    /// Runs one reconcile pass now.
+    /// Runs one reconcile pass now with the configured window.
     pub async fn reconcile_now(&self) -> ReconcileReport {
-        self.engine.reconcile_once().await
+        self.reconcile(ReconcileOptions {
+            window: self.config.reconcile.window,
+            dry_run: false,
+        })
+        .await
+    }
+
+    /// Runs one reconcile pass with explicit options (window, dry run).
+    /// It is not limited by `reconcile.run_timeout`.
+    pub async fn reconcile(&self, options: ReconcileOptions) -> ReconcileReport {
+        self.engine.reconcile_once(options).await
     }
 
     /// Binds the SMTP listener.

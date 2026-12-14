@@ -11,8 +11,8 @@ install -m 0755 "$here/mail2files" /usr/local/bin/mail2files
 install -m 0644 "$here/systemd/mail2files.service" /etc/systemd/system/mail2files.service
 install -m 0644 "$here/systemd/mail2files.sysusers" /usr/lib/sysusers.d/mail2files.conf
 systemd-sysusers /usr/lib/sysusers.d/mail2files.conf
-# The unit creates it too (StateDirectory); needed for import-trail before
-# the first start.
+# The unit creates it too (StateDirectory); needed for `mail2files reconcile`
+# (for example a dry run) before the first start.
 install -d -o mail2files -g mail2files -m 0750 /var/lib/mail2files
 
 install -d -m 0755 /etc/mail2files

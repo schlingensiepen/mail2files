@@ -6,16 +6,18 @@ use jiff::civil::DateTime;
 use mail_parser::MessageParser;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
-use crate::record::{AttachmentInfo, MailRecord, sha256_hex};
+use crate::record::{MailRecord, received_from_id};
 
 /// Identifier of an accepted mail: local receive time (seconds) plus a
 /// sequence number `0000`–`9999`.
 ///
 /// Textual form: `YYYY-MM-DD_HH-MM-SS_NNNN`. Ordering is chronological.
+/// Mails written by the oldest versions have no sequence number
+/// ([`MailId::legacy`], textual form `YYYY-MM-DD_HH-MM-SS`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MailId {
     time: DateTime,
-    seq: u16,
+    seq: Option<u16>,
 }
 
 /// Highest sequence number plus one; sequence numbers wrap around.
@@ -32,7 +34,26 @@ impl MailId {
             .subsec_nanosecond(0)
             .build()
             .map_err(|e| e.to_string())?;
-        Ok(MailId { time, seq })
+        Ok(MailId {
+            time,
+            seq: Some(seq),
+        })
+    }
+
+    /// An id without sequence number, for mails of the oldest versions.
+    pub fn legacy(time: DateTime) -> Result<Self, String> {
+        let mut id = MailId::new(time, 0)?;
+        id.seq = None;
+        Ok(id)
+    }
+
+    /// Builds an id from date (`YYYY-MM-DD`) and time (`HH-MM-SS`) texts
+    /// and an optional sequence number text (`NNNN`).
+    pub fn from_texts(date: &str, time: &str, seq: Option<&str>) -> Option<Self> {
+        match seq {
+            Some(seq) => MailId::from_parts(date, time, seq),
+            None => MailId::from_parts(date, time, "0000").map(|id| MailId { seq: None, ..id }),
+        }
     }
 
     /// Builds an id from separate date (`YYYY-MM-DD`), time (`HH-MM-SS`)
@@ -64,9 +85,14 @@ impl MailId {
         self.time
     }
 
-    /// Sequence number.
+    /// Sequence number (`0` for a legacy id without one).
     pub fn seq(&self) -> u16 {
-        self.seq
+        self.seq.unwrap_or(0)
+    }
+
+    /// Whether the id carries a sequence number.
+    pub fn has_seq(&self) -> bool {
+        self.seq.is_some()
     }
 
     /// `YYYY`
@@ -99,9 +125,9 @@ impl MailId {
         )
     }
 
-    /// `NNNN`
+    /// `NNNN` (`0000` for a legacy id).
     pub fn seq_text(&self) -> String {
-        format!("{:04}", self.seq)
+        format!("{:04}", self.seq())
     }
 }
 
@@ -116,7 +142,11 @@ fn split3(text: &str, sep: char) -> Option<(&str, &str, &str)> {
 
 impl fmt::Display for MailId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}_{}_{}", self.date(), self.clock(), self.seq_text())
+        if self.has_seq() {
+            write!(f, "{}_{}_{}", self.date(), self.clock(), self.seq_text())
+        } else {
+            write!(f, "{}_{}", self.date(), self.clock())
+        }
     }
 }
 
@@ -124,8 +154,13 @@ impl FromStr for MailId {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let (date, time, seq) = split3(s, '_').ok_or_else(|| format!("invalid mail id {s:?}"))?;
-        MailId::from_parts(date, time, seq).ok_or_else(|| format!("invalid mail id {s:?}"))
+        let parts: Vec<&str> = s.split('_').collect();
+        let id = match parts.as_slice() {
+            [date, time, seq] => MailId::from_parts(date, time, seq),
+            [date, time] => MailId::from_texts(date, time, None),
+            _ => None,
+        };
+        id.ok_or_else(|| format!("invalid mail id {s:?}"))
     }
 }
 
@@ -170,8 +205,8 @@ pub struct Attachment {
     pub data: Vec<u8>,
 }
 
-/// An accepted mail: its record (metadata and receipts), the raw message
-/// and the extracted attachments.
+/// An accepted mail: its metadata, the raw message and the extracted
+/// attachments.
 #[derive(Debug, Clone)]
 pub struct Mail {
     record: MailRecord,
@@ -181,7 +216,7 @@ pub struct Mail {
 
 impl Mail {
     /// Creates a new mail at intake time: extracts the attachments and builds
-    /// a fresh record without receipts.
+    /// its metadata.
     pub fn new(id: MailId, received: jiff::Timestamp, envelope: Envelope, raw: Vec<u8>) -> Self {
         let extracted = extract_attachments_checked(&raw);
         let parse_failed = extracted.is_none();
@@ -206,25 +241,11 @@ impl Mail {
         }
     }
 
-    /// Rebuilds a mail from a stored record and the raw message, for
-    /// copying between trails and for refilling targets.
-    pub fn from_record(mut record: MailRecord, raw: Vec<u8>) -> Self {
-        let extracted = extract_attachments_checked(&raw);
-        record.parse_failed |= extracted.is_none();
-        let attachments = extracted.unwrap_or_default();
-        Mail {
-            record,
-            raw: Arc::new(raw),
-            attachments: Arc::new(attachments),
-        }
-    }
-
-    /// Adds receipts to the record (merging with existing ones).
-    pub fn add_receipts(
-        &mut self,
-        receipts: &std::collections::BTreeMap<String, crate::record::Receipt>,
-    ) {
-        self.record.merge_receipts(receipts);
+    /// Rebuilds a mail read from a trail, for copying between trails and
+    /// for refilling targets. The receive time is derived from the id; the
+    /// envelope is not known.
+    pub fn from_trail(id: MailId, raw: Vec<u8>) -> Self {
+        Mail::new(id, received_from_id(id), Envelope::default(), raw)
     }
 
     /// Whether the MIME parser failed on this mail. Such a mail is kept in
@@ -238,7 +259,7 @@ impl Mail {
         self.record.id
     }
 
-    /// Metadata and receipts.
+    /// Metadata.
     pub fn record(&self) -> &MailRecord {
         &self.record
     }
@@ -399,17 +420,6 @@ fn unique_name(base: &str, existing: &[Attachment]) -> String {
         .expect("infinite iterator")
 }
 
-impl AttachmentInfo {
-    pub(crate) fn from_attachment(a: &Attachment) -> Self {
-        AttachmentInfo {
-            filename: a.filename.clone(),
-            content_type: a.content_type.clone(),
-            size: a.data.len() as u64,
-            sha256: sha256_hex(&a.data),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -430,6 +440,18 @@ mod tests {
         assert!("2030-01-02-10-20-30-0042".parse::<MailId>().is_err());
         let json = serde_json::to_string(&a).unwrap();
         assert_eq!(serde_json::from_str::<MailId>(&json).unwrap(), a);
+    }
+
+    #[test]
+    fn legacy_ids_without_sequence() {
+        let l: MailId = "2030-01-02_10-20-30".parse().unwrap();
+        assert!(!l.has_seq());
+        assert_eq!(l.to_string(), "2030-01-02_10-20-30");
+        assert_eq!(l.seq_text(), "0000");
+        let with: MailId = "2030-01-02_10-20-30_0000".parse().unwrap();
+        assert_ne!(l, with);
+        assert!(l < with);
+        assert_eq!(MailId::from_texts("2030-01-02", "10-20-30", None), Some(l));
     }
 
     #[test]

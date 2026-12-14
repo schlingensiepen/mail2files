@@ -11,6 +11,9 @@ use crate::mail::MailId;
 /// older mail2files versions, so their files are recognised.
 pub const DEFAULT_LAYOUT: &str = "{year}/[{date}] [{time}] [{seq}] {filename}";
 
+/// Stands for one digit of the sequence number in a pattern.
+const SEQ_WILDCARD: char = '\u{1}';
+
 /// Last component of the legacy naming scheme.
 pub const LEGACY_FILE_PATTERN: &str = "[{date}] [{time}] [{seq}] {filename}";
 
@@ -134,8 +137,37 @@ impl Layout {
         has(&Token::Id) || (has_date && has(&Token::Time) && has(&Token::Seq))
     }
 
-    /// Renders the relative path for an attachment of mail `id`.
+    /// Renders the relative path for an attachment of mail `id`. A legacy
+    /// id without sequence number renders `{seq}` as `0000`.
     pub fn render(&self, id: &MailId, filename: &str) -> PathBuf {
+        self.render_with(id, filename, &id.seq_text())
+    }
+
+    /// Like [`Layout::render`], but the four digits of the sequence number
+    /// are wildcards. Match the result with [`Layout::matches`]: it finds
+    /// the files of this attachment whatever sequence number they carry
+    /// (older versions numbered attachments differently).
+    pub fn render_any_seq(&self, id: &MailId, filename: &str) -> PathBuf {
+        let wildcard: String = std::iter::repeat_n(SEQ_WILDCARD, 4).collect();
+        self.render_with(id, filename, &wildcard)
+    }
+
+    /// Whether a path component rendered by [`Layout::render_any_seq`]
+    /// matches an actual name.
+    pub fn matches(pattern: &str, name: &str) -> bool {
+        pattern.len() == name.len()
+            && pattern
+                .bytes()
+                .zip(name.bytes())
+                .all(|(p, n)| p == n || (p == SEQ_WILDCARD as u8 && n.is_ascii_digit()))
+    }
+
+    /// Whether a rendered component contains sequence wildcards.
+    pub fn has_wildcard(component: &str) -> bool {
+        component.contains(SEQ_WILDCARD)
+    }
+
+    fn render_with(&self, id: &MailId, filename: &str, seq: &str) -> PathBuf {
         let (stem, ext) = split_ext(filename);
         let mut path = PathBuf::new();
         for comp in &self.components {
@@ -148,8 +180,8 @@ impl Layout {
                     Token::Day => text.push_str(&id.day()),
                     Token::Date => text.push_str(&id.date()),
                     Token::Time => text.push_str(&id.clock()),
-                    Token::Seq => text.push_str(&id.seq_text()),
-                    Token::Id => text.push_str(&id.to_string()),
+                    Token::Seq => text.push_str(seq),
+                    Token::Id => text.push_str(&format!("{}_{}_{seq}", id.date(), id.clock())),
                     Token::Filename => text.push_str(filename),
                     Token::Stem => text.push_str(stem),
                     Token::Ext => text.push_str(ext),
@@ -419,6 +451,48 @@ mod tests {
         let name = "20300102-10-20-30-0042 scan.pdf";
         assert_eq!(l.render(&id(), "scan.pdf"), PathBuf::from(name));
         assert_eq!(l.match_file_name(name), Some(id()));
+    }
+
+    #[test]
+    fn any_seq_patterns_match_every_sequence_number() {
+        let l = Layout::parse("Scans-{year}/[{date}] [{time}] [{seq}] {filename}").unwrap();
+        let pattern = l.render_any_seq(&id(), "scan.pdf");
+        let dir = pattern.parent().unwrap().to_str().unwrap();
+        assert_eq!(dir, "Scans-2030");
+        assert!(!Layout::has_wildcard(dir));
+        let last = pattern.file_name().unwrap().to_str().unwrap();
+        assert!(Layout::has_wildcard(last));
+        assert!(Layout::matches(
+            last,
+            "[2030-01-02] [10-20-30] [0042] scan.pdf"
+        ));
+        assert!(Layout::matches(
+            last,
+            "[2030-01-02] [10-20-30] [0007] scan.pdf"
+        ));
+        assert!(!Layout::matches(
+            last,
+            "[2030-01-02] [10-20-31] [0042] scan.pdf"
+        ));
+        assert!(!Layout::matches(
+            last,
+            "[2030-01-02] [10-20-30] [0042] scan2.pdf"
+        ));
+        assert!(!Layout::matches(
+            last,
+            "[2030-01-02] [10-20-30] [00a2] scan.pdf"
+        ));
+        let by_id = Layout::parse("{id} {filename}").unwrap();
+        let p = by_id.render_any_seq(&id(), "a.pdf");
+        assert!(Layout::matches(
+            p.to_str().unwrap(),
+            "2030-01-02_10-20-30_0099 a.pdf"
+        ));
+        let legacy: MailId = "2030-01-02_10-20-30".parse().unwrap();
+        assert_eq!(
+            l.render(&legacy, "a.pdf"),
+            PathBuf::from("Scans-2030/[2030-01-02] [10-20-30] [0000] a.pdf")
+        );
     }
 
     #[test]
