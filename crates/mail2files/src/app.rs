@@ -42,6 +42,10 @@ struct Cli {
     #[arg(long)]
     listen: Option<SocketAddr>,
 
+    /// Allow `import-trail` as root (its files then belong to root).
+    #[arg(long)]
+    allow_root: bool,
+
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -118,6 +122,18 @@ pub fn main_from(registry: Registry, args: impl IntoIterator<Item = OsString>) -
     runtime.block_on(run(cli, config, registry))
 }
 
+/// Whether the effective user is root (Linux: from `/proc/self/status`).
+fn running_as_root() -> bool {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("Uid:"))
+                .and_then(|l| l.split_whitespace().nth(1).map(|e| e == "0"))
+        })
+        .unwrap_or(false)
+}
+
 fn load(path: &Path) -> Result<Config, ExitCode> {
     Config::load(path).map_err(|e| {
         eprintln!("{e}");
@@ -174,6 +190,14 @@ async fn run(cli: Cli, config: Config, registry: Registry) -> ExitCode {
         no_mark_delivered,
     }) = cli.command
     {
+        if running_as_root() && !cli.allow_root {
+            eprintln!(
+                "import-trail creates trail files owned by the user running it; run it as the \
+                 service user, for example `runuser -u mail2files -- mail2files import-trail …` \
+                 (or pass --allow-root)"
+            );
+            return ExitCode::from(EXIT_CONFIG);
+        }
         return match service.import_legacy_trail(&dir, !no_mark_delivered).await {
             Ok(report) => {
                 println!(
@@ -183,6 +207,9 @@ async fn run(cli: Cli, config: Config, registry: Registry) -> ExitCode {
                     report.failed.len(),
                     report.unrecognised.len()
                 );
+                for path in &report.unrecognised {
+                    eprintln!("unrecognised, not imported: {}", path.display());
+                }
                 for (path, reason) in &report.failed {
                     eprintln!("failed: {}: {reason}", path.display());
                 }

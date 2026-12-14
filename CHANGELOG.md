@@ -34,6 +34,9 @@ Feature complete for 1.0; released for a trial run.
 - systemd watchdog (`WatchdogSec=60s`) and status messages.
 - Logs without ANSI colours when stderr is not a terminal, and without
   timestamps under the journal.
+- `import-trail` imports maildir files of the earliest versions, lists
+  unrecognised files and refuses to run as root without `--allow-root`.
+- `install.sh` never writes the live configuration; `TimeoutStopSec=90`.
 
 ## [0.1.0] — 2026-12-14
 

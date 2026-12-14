@@ -2,6 +2,8 @@
 //!
 //! Older versions stored the raw mail as `[YYYY-MM-DD] [HH-MM-SS] scan.eml`
 //! (later `[YYYY-MM-DD] [HH-MM-SS] [NNNN] scan.eml`) in a flat directory.
+//! The earliest versions used maildir names (`<unix seconds>.M…P…Q….<host>`);
+//! their date and time are taken from the Unix time in the local time zone.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -28,7 +30,7 @@ pub struct ImportReport {
     pub skipped: usize,
     /// Files that could not be imported, with the reason.
     pub failed: Vec<(PathBuf, String)>,
-    /// `.eml` files whose names were not recognised.
+    /// Files whose names were not recognised (not imported).
     pub unrecognised: Vec<PathBuf>,
 }
 
@@ -55,6 +57,32 @@ fn parse_legacy_name(name: &str) -> Option<(String, String, Option<String>)> {
     Some((date.to_string(), time.to_string(), seq))
 }
 
+/// Parses a maildir name `<unix seconds>.M<usec>P<pid>Q<n>.<host>` into
+/// local date and time.
+fn parse_maildir_name(name: &str) -> Option<(String, String, Option<String>)> {
+    let (secs, rest) = name.split_once('.')?;
+    if secs.len() < 9 || secs.len() > 11 || !secs.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let unique = rest.strip_prefix('M')?.split_once('.')?.0;
+    let (usec, rest) = unique.split_once('P')?;
+    let (pid, queue) = rest.split_once('Q')?;
+    if [usec, pid, queue]
+        .iter()
+        .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let local = jiff::Timestamp::from_second(secs.parse().ok()?)
+        .ok()?
+        .to_zoned_datetime(jiff::tz::TimeZone::system());
+    Some((
+        local.strftime("%Y-%m-%d").to_string(),
+        local.strftime("%H-%M-%S").to_string(),
+        None,
+    ))
+}
+
 fn collect(
     dir: &Path,
     depth: usize,
@@ -73,10 +101,16 @@ fn collect(
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.ends_with(".eml") {
+        // Hidden files and files of the current trail format (for example
+        // when the old trail directory is also the new trail) are skipped.
+        let current = [".eml", ".json"].iter().any(|ext| {
+            name.strip_suffix(ext)
+                .is_some_and(|stem| stem.parse::<MailId>().is_ok())
+        });
+        if name.starts_with('.') || current {
             continue;
         }
-        match parse_legacy_name(&name) {
+        match parse_legacy_name(&name).or_else(|| parse_maildir_name(&name)) {
             Some((date, time, seq)) => out.push(Candidate {
                 path,
                 date,
@@ -247,6 +281,26 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_maildir_names() {
+        let (date, time, seq) = parse_maildir_name("1760615412.M694844P356Q9.cronicle").unwrap();
+        let expected = jiff::Timestamp::from_second(1_760_615_412)
+            .unwrap()
+            .to_zoned_datetime(jiff::tz::TimeZone::system());
+        assert_eq!(date, expected.strftime("%Y-%m-%d").to_string());
+        assert_eq!(time, expected.strftime("%H-%M-%S").to_string());
+        assert_eq!(seq, None);
+        for bad in [
+            "scan.pdf",
+            "1760615412.cronicle",
+            "1760615412.M1P2.cronicle",
+            "17606.M1P2Q3.cronicle",
+            "1760615412.MxP2Q3.cronicle",
+        ] {
+            assert!(parse_maildir_name(bad).is_none(), "{bad}");
+        }
+    }
 
     #[test]
     fn parses_legacy_names() {

@@ -14,7 +14,8 @@ ExecStartPre=/usr/local/bin/mail2files --config /etc/mail2files/mail2files.toml 
 ExecStart=/usr/local/bin/mail2files --config /etc/mail2files/mail2files.toml
 Restart=on-failure
 RestartSec=5s
-TimeoutStopSec=60
+# Open sessions and running deliveries get up to 65 s to finish.
+TimeoutStopSec=90
 # The service sends a keep-alive every 30 s; systemd restarts it if they stop.
 WatchdogSec=60s
 # Allows listening on port 25 without running as root.

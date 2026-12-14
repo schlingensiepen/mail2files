@@ -243,6 +243,7 @@ file). As root:
 tar xzf mail2files-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz
 cd mail2files-vX.Y.Z-x86_64-unknown-linux-musl
 ./install.sh                      # binary, unit, service user, example config
+cp /etc/mail2files/mail2files.toml.example /etc/mail2files/mail2files.toml
 $EDITOR /etc/mail2files/mail2files.toml
 mail2files --check-config
 systemctl enable --now mail2files
@@ -256,9 +257,27 @@ validates the configuration before every start, restarts after a crash,
 and has a watchdog (`WatchdogSec=60s`; the service sends a keep-alive
 every 30 s). Logs go to the journal without duplicate timestamps. Port 25
 can be bound via `CAP_NET_BIND_SERVICE`. The target directories must be
-writable for the user `mail2files` (for example via group permissions or
-an ACL: `setfacl -m u:mail2files:rwx /srv/scans`). Updating means
-installing a newer archive and `systemctl restart mail2files`.
+writable for the user `mail2files`, for example with an access ACL plus a
+default ACL so that folders mail2files creates stay usable for others:
+`setfacl -m u:mail2files:rwx -m d:u:mail2files:rwx /srv/scans`. Files are
+created with mode 0644 owned by `mail2files`; to let a shared group edit
+or delete them, add `UMask=0002` in a drop-in and use a setgid group
+directory. The unit sets `MAIL2FILES_STATE_DIR`, which takes precedence over
+`server.state_dir`.
+
+Local changes to the unit belong into a drop-in (`systemctl edit
+mail2files`); `install.sh` replaces the unit on every update. In containers
+that do not allow the sandboxing options (for example some unprivileged
+LXC containers, start fails with status 226/NAMESPACE), disable them in a
+drop-in: `ProtectSystem=no`, `ProtectHome=no`, `PrivateTmp=no`. If the
+service listens on a port above 1023, `AmbientCapabilities=` can be
+cleared.
+
+Mail ids, file names and `{year}` folders use the local time zone of the
+host; set it (`timedatectl set-timezone`) before the first start.
+
+Updating means installing a newer archive and
+`systemctl restart mail2files`.
 
 **Container:**
 
@@ -277,12 +296,18 @@ should listen on port 2525.
 
 ### Migrating from an older version
 
-Older versions wrote `[YYYY-MM-DD] [HH-MM-SS] scan.eml` files into a trail
-folder. Import them once:
+Older versions wrote `[YYYY-MM-DD] [HH-MM-SS] scan.eml` files (the
+earliest ones maildir files named `<unix seconds>.M…P…Q….<host>`) into a
+trail folder. Import them once, as the service user, so the trail files
+belong to it:
 
 ```sh
-mail2files --config /etc/mail2files/mail2files.toml import-trail /old/trail
+runuser -u mail2files -- mail2files --config /etc/mail2files/mail2files.toml \
+    import-trail /old/trail
 ```
+
+`import-trail` refuses to run as root unless `--allow-root` is given. It
+lists every file it does not recognise; those are not imported.
 
 The imported mails are marked as delivered to all configured targets (use
 `--no-mark-delivered` to have them delivered again). Repeating the import
