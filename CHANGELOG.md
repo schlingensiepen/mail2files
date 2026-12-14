@@ -12,6 +12,13 @@ API, including the plugin API in `mail2files::core`; patch releases
 tag. The configuration file format and the on-disk formats of the trails
 follow the same rule; incompatible changes are listed here.
 
+## [Unreleased]
+
+### Fixed
+
+- `install.sh` creates `/var/lib/mail2files`, so `import-trail` works
+  before the first start of the service.
+
 ## [0.9.0] — 2026-12-14
 
 Feature complete for 1.0; released for a trial run.
