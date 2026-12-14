@@ -166,10 +166,14 @@ async fn delivers_mail_to_trails_and_directory() {
         &id[11..19],
         &id[20..]
     ));
+    wait_for(|| pdf.exists()).await;
     assert_eq!(fs::read(&pdf).unwrap(), b"%PDF-1.7 test");
 
     for trail in [&d.trail_a, &d.trail_b] {
         let eml = trail.join(year).join(format!("{id}.eml"));
+        // 250 is sent once min_trails have the mail; the other trail may
+        // still be writing.
+        wait_for(|| eml.exists()).await;
         assert!(fs::read(&eml).unwrap().windows(4).any(|w| w == b"Scan"));
         let json = trail.join(year).join(format!("{id}.json"));
         wait_for(|| {
