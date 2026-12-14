@@ -12,6 +12,22 @@ API, including the plugin API in `mail2files::core`; patch releases
 tag. The configuration file format and the on-disk formats of the trails
 follow the same rule; incompatible changes are listed here.
 
+## [Unreleased]
+
+### Changed
+
+- Target type `path`: a layout counts as unique if the id parts appear
+  anywhere in its relative path, not only in the file name (for example
+  `{year}/{month}/{day}/[{time}] [{seq}] {filename}`). Files are matched
+  by their whole relative path.
+
+### Added
+
+- Target type `path`: `allow_ambiguous_layout` forces a layout without
+  unique names; clashes get a hex Unix millisecond suffix.
+- `Layout::parse_allow_ambiguous`, `Layout::is_unique` and
+  `Layout::match_path`.
+
 ## [0.1.0] — 2026-12-14
 
 ### Added

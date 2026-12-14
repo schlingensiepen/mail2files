@@ -10,7 +10,16 @@
 //! max_size = "10 GiB"             # optional: shrink above this size
 //! max_age  = "90d"                # optional: shrink older mails
 //! fsync    = true                 # optional, default true
+//! allow_ambiguous_layout = false  # optional, see below
 //! ```
+//!
+//! The layout must produce unique names (see [`Layout`]); otherwise the
+//! configuration check fails. `allow_ambiguous_layout = true` forces such a
+//! layout. A name clash with a file of different content is then resolved
+//! by appending the current Unix time in milliseconds as hex to the file
+//! stem (`scan-19b2f1c3a80.pdf`). Files of an ambiguous layout cannot be
+//! mapped back to their mails, so the target cannot verify presence
+//! (refill mode `missing` stores again) and cannot shrink.
 //!
 //! Files written by earlier mail2files versions
 //! (`[YYYY-MM-DD] [HH-MM-SS] [NNNN] name`) are recognised as well, so they
@@ -65,6 +74,8 @@ struct Params {
     max_age: Option<String>,
     #[serde(default = "default_true")]
     fsync: bool,
+    #[serde(default)]
+    allow_ambiguous_layout: bool,
 }
 
 fn default_true() -> bool {
@@ -84,7 +95,13 @@ impl TargetFactory for PathFactory {
         if !p.path.is_absolute() {
             return Err(format!("path {:?} must be absolute", p.path));
         }
-        let layout = Layout::parse(p.layout.as_deref().unwrap_or(DEFAULT_LAYOUT))?;
+        let source = p.layout.as_deref().unwrap_or(DEFAULT_LAYOUT);
+        let layout = if p.allow_ambiguous_layout {
+            Layout::parse_allow_ambiguous(source)?
+        } else {
+            Layout::parse(source)
+                .map_err(|e| format!("{e}; set allow_ambiguous_layout = true to force it"))?
+        };
         let filter = p
             .filter
             .iter()
@@ -96,6 +113,15 @@ impl TargetFactory for PathFactory {
             .map(parse_duration)
             .transpose()
             .map_err(|e| format!("max_age: {e}"))?;
+        if !layout.is_unique() && (p.max_size.is_some() || max_age.is_some()) {
+            return Err(format!(
+                "layout {source:?} does not produce unique names; max_size and max_age need a \
+                 layout that does"
+            ));
+        }
+        if !layout.is_unique() {
+            tracing::warn!(layout = source, "layout does not produce unique names");
+        }
         let shrink = (p.max_size.is_some() || max_age.is_some()).then_some(ShrinkPolicy {
             max_size: p.max_size.map(|s| s.as_u64()),
             max_age,
@@ -175,15 +201,42 @@ impl PathTarget {
                 .any(|f| f.matches(filename, content_type))
     }
 
-    fn identify(&self, name: &str) -> Option<MailId> {
-        if is_temporary(name) {
+    fn identify(&self, path: &Path) -> Option<MailId> {
+        let name = path.file_name()?.to_string_lossy();
+        if is_temporary(&name) {
             return None;
         }
-        self.layout.match_file_name(name).or_else(|| {
+        let relative = path.strip_prefix(&self.root).ok()?;
+        self.layout.match_path(relative).or_else(|| {
             Layout::parse(LEGACY_FILE_PATTERN)
                 .ok()
-                .and_then(|l| l.match_file_name(name))
+                .and_then(|l| l.match_file_name(&name))
         })
+    }
+
+    /// Stores one file of a mail with an ambiguous layout: an existing file
+    /// with the same content counts as stored, a clash gets a hex Unix
+    /// millisecond suffix.
+    fn write_ambiguous(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+        if write_new(path, data, self.fsync)? || fs::read(path)? == data {
+            return Ok(());
+        }
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let (stem, ext) = match name.rfind('.') {
+            Some(pos) if pos > 0 => (&name[..pos], &name[pos..]),
+            _ => (name.as_str(), ""),
+        };
+        let mut millis = jiff::Timestamp::now().as_millisecond().max(0) as u64;
+        loop {
+            let candidate = path.with_file_name(format!("{stem}-{millis:x}{ext}"));
+            if write_new(&candidate, data, self.fsync)? || fs::read(&candidate)? == data {
+                return Ok(());
+            }
+            millis += 1;
+        }
     }
 
     /// Walks the tree and reports every recognised file.
@@ -202,10 +255,10 @@ impl PathTarget {
                 if !kind.is_file() {
                     continue;
                 }
-                let name = entry.file_name();
-                if let Some(id) = self.identify(&name.to_string_lossy()) {
+                let path = entry.path();
+                if let Some(id) = self.identify(&path) {
                     let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                    visit(id, &entry.path(), size);
+                    visit(id, &path, size);
                 }
             }
         }
@@ -244,6 +297,10 @@ impl Target for PathTarget {
                 if let Some(parent) = path.parent() {
                     create_dir_all_synced(parent, t.fsync)?;
                 }
+                if !t.layout.is_unique() {
+                    t.write_ambiguous(&path, &attachment.data)?;
+                    continue;
+                }
                 // Never replace an existing file: a different content means
                 // the file was edited (or belongs to someone else).
                 if !write_new(&path, &attachment.data, t.fsync)?
@@ -266,6 +323,9 @@ impl Target for PathTarget {
     }
 
     async fn contains(&self, record: &MailRecord) -> Result<Option<bool>, TargetError> {
+        if !self.layout.is_unique() {
+            return Ok(None);
+        }
         let record = record.clone();
         self.blocking(move |t| {
             require_dir(&t.root)?;
@@ -504,6 +564,92 @@ mod tests {
         assert!(t.probe().await.is_err());
         assert!(t.store(&mail("2030-01-02_10-20-30_0003")).await.is_err());
         assert!(!root.exists());
+    }
+
+    #[tokio::test]
+    async fn date_in_directories_is_recognised() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = create(
+            dir.path(),
+            "layout = \"Scans-{year}/{month}/{day}/[{time}] [{seq}] {filename}\"\nmax_size = \"1 GiB\"",
+        );
+        let m = mail("2030-01-02_10-20-30_0042");
+        t.store(&m).await.unwrap();
+        assert!(
+            dir.path()
+                .join("Scans-2030/01/02/[10-20-30] [0042] scan.pdf")
+                .exists()
+        );
+        assert_eq!(t.contains(m.record()).await.unwrap(), Some(true));
+        assert_eq!(t.usage().await.unwrap()[&m.id()], 16 + 4);
+        t.remove(m.id()).await.unwrap();
+        assert!(t.usage().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn forced_ambiguous_layout_appends_hex_millis_on_clash() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = create(
+            dir.path(),
+            "layout = \"Scans-{year}/{filename}\"\nallow_ambiguous_layout = true",
+        );
+        let first = mail("2030-01-02_10-20-30_0001");
+        t.store(&first).await.unwrap();
+        t.store(&first).await.unwrap();
+        let folder = dir.path().join("Scans-2030");
+        let count = || fs::read_dir(&folder).unwrap().count();
+        assert_eq!(count(), 2, "storing the same mail again adds nothing");
+        assert_eq!(t.contains(first.record()).await.unwrap(), None);
+        fs::write(folder.join("scan.pdf"), b"edited by someone").unwrap();
+        t.store(&first).await.unwrap();
+        assert_eq!(count(), 3);
+        let suffixed: Vec<String> = fs::read_dir(&folder)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.starts_with("scan-"))
+            .collect();
+        assert_eq!(suffixed.len(), 1, "{suffixed:?}");
+        let hex = suffixed[0]
+            .strip_prefix("scan-")
+            .and_then(|n| n.strip_suffix(".pdf"))
+            .unwrap();
+        assert!(u64::from_str_radix(hex, 16).is_ok(), "{hex}");
+        assert_eq!(
+            fs::read(folder.join(&suffixed[0])).unwrap(),
+            b"%PDF-1.4 content"
+        );
+        t.store(&first).await.unwrap();
+        assert_eq!(count(), 3, "the suffixed copy counts as stored");
+    }
+
+    #[test]
+    fn ambiguous_layout_needs_force_and_cannot_shrink() {
+        let params = |extra: &str| -> toml::Table {
+            toml::from_str(&format!("path = \"/srv/x\"\n{extra}")).unwrap()
+        };
+        let err = PathFactory
+            .create("t", params("layout = \"{filename}\""))
+            .err()
+            .unwrap();
+        assert!(err.contains("allow_ambiguous_layout"), "{err}");
+        assert!(
+            PathFactory
+                .create(
+                    "t",
+                    params("layout = \"{filename}\"\nallow_ambiguous_layout = true")
+                )
+                .is_ok()
+        );
+        assert!(
+            PathFactory
+                .create(
+                    "t",
+                    params(
+                        "layout = \"{filename}\"\nallow_ambiguous_layout = true\nmax_age = \"30d\""
+                    )
+                )
+                .is_err()
+        );
     }
 
     #[test]

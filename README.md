@@ -131,6 +131,7 @@ receipts). At least one trail is required.
 |---|---|---|
 | `path` | — | Root directory (absolute, must exist) |
 | `fsync` | `true` | Sync files and directories after writing |
+| `allow_ambiguous_layout` | `false` | Force a layout that does not produce unique names (see below) |
 
 ### Type `path`
 
@@ -144,6 +145,7 @@ Stores the attachments of each mail.
 | `max_size` | — | Shrink the target above this size |
 | `max_age` | — | Remove mails older than this |
 | `fsync` | `true` | Sync files and directories after writing |
+| `allow_ambiguous_layout` | `false` | Force a layout that does not produce unique names (see below) |
 
 Attachment names are sanitized: characters that are invalid on common
 file systems (including SMB shares) are replaced, leading dots and trailing
@@ -156,9 +158,21 @@ new files are created by check-and-rename; a warning is logged once.
 
 Layout placeholders: `{year}`, `{month}`, `{day}`, `{date}` (`YYYY-MM-DD`),
 `{time}` (`HH-MM-SS`), `{seq}` (`NNNN`), `{id}`, `{filename}`, `{stem}`,
-`{ext}`. The file name part must contain `{filename}` (or `{stem}`) and
-either `{id}` or the date, `{time}` and `{seq}` — that is how mail2files
-recognises its files later. Files named like the default layout
+`{ext}`. Directory parts may use placeholders too, so a layout like
+`Scans-{year}/[{date}] [{time}] [{seq}] {filename}` starts a new folder
+every year. The file name part must contain `{filename}` (or `{stem}`).
+
+The layout must produce unique names: somewhere in the path it needs
+`{id}`, or the date (`{date}`, or `{year}`, `{month}` and `{day}`),
+`{time}` and `{seq}`. That is how mail2files maps files back to their
+mails. `--check-config` rejects other layouts. Setting
+`allow_ambiguous_layout = true` forces them anyway: a name clash with a
+file of different content is then resolved by appending the Unix time in
+milliseconds as hex to the stem (`scan-19b2f1c3a80.pdf`). Such a target
+cannot verify presence (refill mode `missing` stores again) and cannot
+shrink (`max_size` and `max_age` are rejected).
+
+Files named like the default layout
 (`[YYYY-MM-DD] [HH-MM-SS] [NNNN] name`) are always recognised.
 
 ## Reconcile semantics

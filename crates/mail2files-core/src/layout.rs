@@ -34,16 +34,35 @@ enum Token {
 /// Placeholders: `{year}`, `{month}`, `{day}`, `{date}` (`YYYY-MM-DD`),
 /// `{time}` (`HH-MM-SS`), `{seq}` (`NNNN`), `{id}`, `{filename}`, `{stem}`
 /// and `{ext}`. Path components are separated by `/`. The last component
-/// must contain the file name and enough of the id to identify the mail.
+/// must contain the file name. The whole relative path must contain enough
+/// of the id to identify the mail: `{id}`, or the date (`{date}` or
+/// `{year}`, `{month}` and `{day}`), `{time}` and `{seq}`, in any
+/// component. Such a layout produces unique names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
     source: String,
     components: Vec<Vec<Token>>,
+    unique: bool,
 }
 
 impl Layout {
-    /// Parses and validates a template.
+    /// Parses and validates a template; rejects templates that do not
+    /// produce unique names.
     pub fn parse(source: &str) -> Result<Self, String> {
+        let layout = Self::parse_allow_ambiguous(source)?;
+        if !layout.unique {
+            return Err(format!(
+                "layout {source:?} does not produce unique names: the path must contain {{id}}, \
+                 or the date ({{date}} or {{year}}, {{month}} and {{day}}), {{time}} and {{seq}}"
+            ));
+        }
+        Ok(layout)
+    }
+
+    /// Parses a template that may produce the same name for different
+    /// mails. Check [`Layout::is_unique`]; such a layout cannot map files
+    /// back to their mails.
+    pub fn parse_allow_ambiguous(source: &str) -> Result<Self, String> {
         let mut components = Vec::new();
         for part in source.split('/') {
             if part.is_empty() || part == "." || part == ".." {
@@ -53,12 +72,20 @@ impl Layout {
             }
             components.push(parse_component(part).map_err(|e| format!("layout {source:?}: {e}"))?);
         }
-        let layout = Layout {
+        let mut layout = Layout {
             source: source.to_string(),
             components,
+            unique: false,
         };
         layout.validate()?;
+        layout.unique = layout.identifies();
         Ok(layout)
+    }
+
+    /// Whether every mail gets its own names, so files can be mapped back
+    /// to their mails.
+    pub fn is_unique(&self) -> bool {
+        self.unique
     }
 
     /// The template text.
@@ -87,7 +114,6 @@ impl Layout {
                 ));
             }
         }
-        let has = |t: &Token| last.contains(t);
         let names = last
             .iter()
             .filter(|t| matches!(t, Token::Filename | Token::Stem))
@@ -98,16 +124,14 @@ impl Layout {
                 self.source
             ));
         }
+        Ok(())
+    }
+
+    fn identifies(&self) -> bool {
+        let has = |t: &Token| self.components.iter().any(|c| c.contains(t));
         let has_date =
             has(&Token::Date) || (has(&Token::Year) && has(&Token::Month) && has(&Token::Day));
-        let identifies = has(&Token::Id) || (has_date && has(&Token::Time) && has(&Token::Seq));
-        if !identifies {
-            return Err(format!(
-                "layout {:?}: the file name must contain {{id}} or the date, {{time}} and {{seq}}",
-                self.source
-            ));
-        }
-        Ok(())
+        has(&Token::Id) || (has_date && has(&Token::Time) && has(&Token::Seq))
     }
 
     /// Renders the relative path for an attachment of mail `id`.
@@ -136,12 +160,34 @@ impl Layout {
         path
     }
 
-    /// Recovers the mail id from a file name (last path component).
+    /// Recovers the mail id from a file name, for layouts with a single
+    /// path component.
     pub fn match_file_name(&self, name: &str) -> Option<MailId> {
-        let last = self.components.last()?;
-        let mut caps = Captures::default();
-        if !match_tokens(last, name, &mut caps) {
+        self.match_components(&[name])
+    }
+
+    /// Recovers the mail id from a path relative to the target root. The
+    /// path must have as many components as the layout.
+    pub fn match_path(&self, relative: &std::path::Path) -> Option<MailId> {
+        let parts: Option<Vec<&str>> = relative
+            .components()
+            .map(|c| match c {
+                std::path::Component::Normal(s) => s.to_str(),
+                _ => None,
+            })
+            .collect();
+        self.match_components(&parts?)
+    }
+
+    fn match_components(&self, parts: &[&str]) -> Option<MailId> {
+        if !self.unique || parts.len() != self.components.len() {
             return None;
+        }
+        let mut caps = Captures::default();
+        for (tokens, part) in self.components.iter().zip(parts) {
+            if !match_tokens(tokens, part, &mut caps) {
+                return None;
+            }
         }
         caps.into_id()
     }
@@ -326,8 +372,15 @@ mod tests {
             PathBuf::from("archive-2030/01/2030-01-02_10-20-30_0042-scan.pdf")
         );
         assert_eq!(
-            l.match_file_name("2030-01-02_10-20-30_0042-scan.pdf"),
+            l.match_path(std::path::Path::new(
+                "archive-2030/01/2030-01-02_10-20-30_0042-scan.pdf"
+            )),
             Some(id())
+        );
+        assert_eq!(
+            l.match_file_name("2030-01-02_10-20-30_0042-scan.pdf"),
+            None,
+            "a multi-component layout matches whole relative paths only"
         );
     }
 
@@ -335,15 +388,24 @@ mod tests {
     fn matches_default_and_legacy_names() {
         let l = Layout::parse(DEFAULT_LAYOUT).unwrap();
         assert_eq!(
-            l.match_file_name("[2030-01-02] [10-20-30] [0042] scan_0002.pdf"),
+            l.match_path(std::path::Path::new(
+                "2030/[2030-01-02] [10-20-30] [0042] scan_0002.pdf"
+            )),
             Some(id())
         );
         assert_eq!(
-            l.match_file_name("[2030-01-02] [10-20-30] [0042] a [b] c.pdf"),
+            l.match_path(std::path::Path::new(
+                "2030/[2030-01-02] [10-20-30] [0042] a [b] c.pdf"
+            )),
             Some(id())
         );
-        assert_eq!(l.match_file_name("Scans.zip"), None);
-        assert_eq!(l.match_file_name("[2030-01-02] [10-20-30] scan.eml"), None);
+        assert_eq!(l.match_path(std::path::Path::new("2030/Scans.zip")), None);
+        assert_eq!(
+            l.match_path(std::path::Path::new(
+                "2030/[2030-01-02] [10-20-30] scan.eml"
+            )),
+            None
+        );
         let legacy = Layout::parse(LEGACY_FILE_PATTERN).unwrap();
         assert_eq!(
             legacy.match_file_name("[2030-01-02] [10-20-30] [0042] x.pdf"),
@@ -357,6 +419,37 @@ mod tests {
         let name = "20300102-10-20-30-0042 scan.pdf";
         assert_eq!(l.render(&id(), "scan.pdf"), PathBuf::from(name));
         assert_eq!(l.match_file_name(name), Some(id()));
+    }
+
+    #[test]
+    fn date_in_directories_is_unique() {
+        let l = Layout::parse("{year}/{month}/{day}/[{time}] [{seq}] {filename}").unwrap();
+        assert!(l.is_unique());
+        let rel = l.render(&id(), "scan.pdf");
+        assert_eq!(rel, PathBuf::from("2030/01/02/[10-20-30] [0042] scan.pdf"));
+        assert_eq!(l.match_path(&rel), Some(id()));
+        assert_eq!(
+            l.match_path(std::path::Path::new("[10-20-30] [0042] scan.pdf")),
+            None
+        );
+        let scans = Layout::parse("Scans-{year}/[{date}] [{time}] [{seq}] {filename}").unwrap();
+        assert_eq!(scans.match_path(&scans.render(&id(), "a.pdf")), Some(id()));
+    }
+
+    #[test]
+    fn ambiguous_layouts_only_when_allowed() {
+        for ambiguous in [
+            "{filename}",
+            "Scans-{year}/{filename}",
+            "[{date}] [{time}] {filename}",
+        ] {
+            let err = Layout::parse(ambiguous).unwrap_err();
+            assert!(err.contains("unique"), "{err}");
+            let l = Layout::parse_allow_ambiguous(ambiguous).unwrap();
+            assert!(!l.is_unique());
+            assert_eq!(l.match_path(&l.render(&id(), "scan.pdf")), None);
+        }
+        assert!(Layout::parse_allow_ambiguous("{year}/{filename}/{seq}").is_err());
     }
 
     #[test]
