@@ -1,0 +1,50 @@
+# Example configuration for mail2files.
+# All paths are examples; target root directories must already exist.
+
+[server]
+listen           = "0.0.0.0:2525"
+hostname         = "mail2files.example.org"
+max_message_size = "32 MiB"
+# Only these client networks may connect (empty or omitted: everybody).
+allowed_networks = ["192.0.2.0/24"]
+state_dir        = "/var/lib/mail2files"
+idle_timeout     = "5m"
+
+[acceptance]
+# Number of trails that must store a mail before it is acknowledged.
+min_trails = 1
+
+[reconcile]
+interval        = "15m"   # regular reconcile pass
+probe_interval  = "1m"    # availability checks; a returning target triggers a pass
+op_timeout      = "30s"   # timeout of a single target operation
+run_timeout     = "10m"   # upper bound of a whole pass
+on_startup      = true
+
+# Targets are processed in this order. Trails come first by nature: a mail is
+# acknowledged once it is in the trails, all other targets follow.
+
+[[target]]
+name = "trail-local"
+type = "trail"
+path = "/srv/mail2files/trail"
+
+[[target]]
+name = "trail-remote"
+type = "trail"
+path = "/mnt/share/mail2files-trail"
+
+[[target]]
+name   = "scans"
+type   = "path"
+path   = "/mnt/share/scans"
+layout = "archive-{year}/[{date}] [{time}] [{seq}] {filename}"
+refill = "undelivered"     # default; deleted files are not restored
+
+[[target]]
+name     = "inbox"
+type     = "path"
+path     = "/srv/scans"
+filter   = ["pdf"]
+max_size = "10 GiB"        # oldest mails are removed above this size
+backfill = "30d"           # when added later, fill the last 30 days

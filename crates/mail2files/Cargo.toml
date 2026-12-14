@@ -1,0 +1,32 @@
+[package]
+name = "mail2files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "SMTP gateway that stores incoming mail and attachments into pluggable targets"
+readme = "../../README.md"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "mail2files"
+path = "src/main.rs"
+
+[dependencies]
+mail2files-core.workspace = true
+mail2files-target-trail.workspace = true
+mail2files-target-path.workspace = true
+tokio.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+sd-notify.workspace = true
+
+[dev-dependencies]
+serde.workspace = true
+lettre.workspace = true
+tempfile.workspace = true
+serde_json.workspace = true

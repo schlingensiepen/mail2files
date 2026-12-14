@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/mail2files-core",
+    "crates/mail2files-target-trail",
+    "crates/mail2files-target-path",
+    "crates/mail2files",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/schlingensiepen/mail2files"
+rust-version = "1.98"
+
+[workspace.dependencies]
+mail2files-core = { path = "crates/mail2files-core", version = "0.1.0" }
+mail2files-target-trail = { path = "crates/mail2files-target-trail", version = "0.1.0" }
+mail2files-target-path = { path = "crates/mail2files-target-path", version = "0.1.0" }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal", "fs"] }
+smtp-proto = "=0.2.5"
+mail-parser = "1.0"
+toml = "1.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4.6", features = ["derive", "env"] }
+bytesize = { version = "2.9", features = ["serde"] }
+jiff = { version = "1.1", features = ["serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+async-trait = "0.1"
+sd-notify = "0.5"
+thiserror = "2"
+anyhow = "1"
+sha2 = "0.10"
+lettre = { version = "0.11", default-features = false, features = ["tokio1", "smtp-transport", "builder", "hostname"] }
+tempfile = "3.27"
+mail-builder = "2.0"
