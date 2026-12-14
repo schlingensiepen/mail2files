@@ -229,6 +229,29 @@ impl PathTarget {
             Some(pos) if pos > 0 => (&name[..pos], &name[pos..]),
             _ => (name.as_str(), ""),
         };
+        // A copy stored by an earlier attempt counts as stored (stores are
+        // retried, so they must stay idempotent).
+        if let Some(dir) = path.parent() {
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                let other = entry.file_name();
+                let other = other.to_string_lossy();
+                let is_copy = other
+                    .strip_prefix(stem)
+                    .and_then(|rest| rest.strip_prefix('-'))
+                    .and_then(|rest| rest.strip_suffix(ext))
+                    .is_some_and(|hex| {
+                        !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                    });
+                if is_copy
+                    && entry.file_type()?.is_file()
+                    && entry.metadata()?.len() == data.len() as u64
+                    && fs::read(entry.path())? == data
+                {
+                    return Ok(());
+                }
+            }
+        }
         let mut millis = jiff::Timestamp::now().as_millisecond().max(0) as u64;
         loop {
             let candidate = path.with_file_name(format!("{stem}-{millis:x}{ext}"));
@@ -618,6 +641,7 @@ mod tests {
             fs::read(folder.join(&suffixed[0])).unwrap(),
             b"%PDF-1.4 content"
         );
+        std::thread::sleep(std::time::Duration::from_millis(5));
         t.store(&first).await.unwrap();
         assert_eq!(count(), 3, "the suffixed copy counts as stored");
     }
