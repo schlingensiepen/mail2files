@@ -654,3 +654,17 @@ async fn dry_run_lists_writes_and_changes_nothing() {
     let report = service.reconcile(all_dry).await;
     assert!(report.writes.is_empty(), "{:?}", report.writes);
 }
+
+#[tokio::test]
+async fn state_directory_is_locked_by_one_process() {
+    let fx = Fixture::new();
+    let state = tempfile::tempdir().unwrap();
+    let service = build_from_toml(&config(state.path(), "", TWO_TRAILS_ONE_SINK), &fx.registry)
+        .await
+        .unwrap();
+    let held = service.lock().unwrap();
+    let err = service.lock().unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+    drop(held);
+    assert!(service.lock().is_ok());
+}

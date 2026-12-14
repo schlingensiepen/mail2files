@@ -169,11 +169,38 @@ impl Service {
 
     /// Binds the SMTP listener.
     pub async fn bind(self) -> std::io::Result<BoundService> {
+        let lock = self.lock()?;
         let listener = TcpListener::bind(self.config.server.listen).await?;
         Ok(BoundService {
             service: self,
             listener,
+            _lock: lock,
         })
+    }
+
+    /// Takes the exclusive lock of the state directory. The running
+    /// service holds it; a one-shot reconcile that writes takes it too, so
+    /// the two never work on the same trails at once (a dry run needs no
+    /// lock). Fails if another process holds it.
+    pub fn lock(&self) -> std::io::Result<std::fs::File> {
+        let path = self.config.server.state_dir.join("mail2files.lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                format!(
+                    "{} is locked: another mail2files process (the running service?) uses this \
+                     state directory",
+                    path.display()
+                ),
+            )),
+            Err(std::fs::TryLockError::Error(e)) => Err(e),
+        }
     }
 }
 
@@ -210,6 +237,7 @@ async fn seed_from_trails(journals: &[Arc<Slot<dyn Journal>>]) -> u16 {
 pub struct BoundService {
     service: Service,
     listener: TcpListener,
+    _lock: std::fs::File,
 }
 
 impl BoundService {
@@ -221,7 +249,11 @@ impl BoundService {
     /// Serves until `shutdown` completes, then stops accepting, lets
     /// running sessions and deliveries finish and stops the workers.
     pub async fn run(self, shutdown: impl Future<Output = ()>) {
-        let BoundService { service, listener } = self;
+        let BoundService {
+            service,
+            listener,
+            _lock,
+        } = self;
         let engine = service.engine.clone();
         let server = &service.config.server;
         let settings = Arc::new(SmtpSettings {

@@ -20,6 +20,7 @@ impl SeqCounter {
     /// Opens the counter file. If it does not exist, `seed` provides the
     /// starting value (for example derived from the trails).
     pub fn open(path: &Path, seed: impl FnOnce() -> u16) -> io::Result<Self> {
+        let mut created = false;
         let next = match fs::read_to_string(path) {
             Ok(text) => text
                 .trim()
@@ -32,7 +33,10 @@ impl SeqCounter {
                         format!("invalid counter file {}", path.display()),
                     )
                 })?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => seed() % SEQ_MODULO,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                created = true;
+                seed() % SEQ_MODULO
+            }
             Err(e) => return Err(e),
         };
         if let Some(parent) = path.parent() {
@@ -42,7 +46,10 @@ impl SeqCounter {
             path: path.to_path_buf(),
             next: Mutex::new(next),
         };
-        counter.persist(next)?;
+        // An existing file is left alone: another process may be using it.
+        if created {
+            counter.persist(next)?;
+        }
         Ok(counter)
     }
 

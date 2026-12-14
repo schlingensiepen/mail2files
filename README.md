@@ -39,7 +39,7 @@ Command line:
 | `-c, --config <FILE>` | Configuration file (default `/etc/mail2files/mail2files.toml`, env `MAIL2FILES_CONFIG`) |
 | `--check-config` | Validate the configuration and exit (exit code 2 on errors) |
 | `--listen <ADDR>` | Override `server.listen` |
-| `reconcile [--dry-run] [--all \| --window <DURATION>]` | Run one reconcile pass and exit; `--dry-run` only lists what would be written (see *Reconcile semantics*) |
+| `reconcile [--dry-run] [--all \| --window <DURATION>]` | Run one reconcile pass and exit; `--dry-run` only lists what would be written (see *Reconcile semantics*). Without `--dry-run` it needs the service to be stopped (the state directory is locked while it runs). |
 
 Logging goes to stderr; the level is set with `MAIL2FILES_LOG`
 (for example `MAIL2FILES_LOG=debug`).
@@ -160,11 +160,16 @@ Layout placeholders: `{year}`, `{month}`, `{day}`, `{date}` (`YYYY-MM-DD`),
 every year. The file name part must contain `{filename}` (or `{stem}`).
 
 **Presence.** An attachment counts as present when a file with its
-rendered name exists — whatever sequence number the name carries. Older
-versions numbered every attachment separately, and their trails have no
-number at all; this rule recognises their files, so nothing is stored
-twice. A mail from a trail without sequence number that is missing in a
-target is written with `0000`.
+rendered name exists, or a file whose name differs only in the four digits
+of the sequence number **and** whose content is identical. Older versions
+numbered every attachment separately, and their trails have no number at
+all; this rule recognises their files, so nothing is stored twice, while a
+different mail of the same second with an attachment of the same name is
+still stored. A mail from a trail without sequence number that is missing
+in a target is written with `0000`. If `{seq}` appears in a directory part
+of the layout, only the exact name counts. Names are compared after
+sanitizing (see above); attachments whose names the old version wrote
+unsanitized are not recognised — the dry run shows them.
 
 The layout must produce unique names: somewhere in the path it needs
 `{id}`, or the date (`{date}`, or `{year}`, `{month}` and `{day}`),
@@ -189,8 +194,8 @@ unavailable target comes back.
    (`reconcile.window`, default the last 7 days; newest first) and every
    target with `refill = true`, mail2files works out which files the
    target should hold and writes those that are missing (see *Presence*
-   above). Nothing is ever deleted or overwritten, so a file removed from
-   a target within the window is written again.
+   above). Nothing is ever deleted or overwritten, so a file removed,
+   moved or renamed in a target within the window is written again.
 3. **Dry run.** `mail2files reconcile --dry-run` runs the same pass but
    only prints every write it would do (`would write <target> <mail>
    <path>`) and a summary. `--all` checks every mail in the trails instead
@@ -203,7 +208,8 @@ target rejects its file name) is logged and skipped; the pass continues
 and tries it again next time. A target that times out, or fails five mails
 in a row, is skipped for the rest of the pass. A pass that exceeds
 `run_timeout` is aborted and re-queued; since the newest mails come first,
-the most recent outage is handled first.
+the most recent outage is handled first (after the trails have filled each
+other, which comes first in every pass).
 
 Every target operation runs with a timeout and a bounded number of pending
 operations per target, so a hanging mount affects only its own target. A
@@ -256,7 +262,9 @@ service listens on a port above 1023, `AmbientCapabilities=` can be
 cleared.
 
 Mail ids, file names and `{year}` folders use the local time zone of the
-host; set it (`timedatectl set-timezone`) before the first start.
+host; set it (`timedatectl set-timezone`) before the first start. In a
+container set `TZ` (for example `-e TZ=Europe/Berlin`), otherwise names are
+in UTC and do not line up with those of an older version.
 
 Updating means installing a newer archive and
 `systemctl restart mail2files`.

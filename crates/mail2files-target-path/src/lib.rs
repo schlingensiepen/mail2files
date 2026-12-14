@@ -155,6 +155,18 @@ pub struct PathTarget {
     fsync: bool,
 }
 
+/// Whether the file at `path` holds exactly `data` (size first).
+fn same_content(path: &Path, data: &[u8]) -> io::Result<bool> {
+    match fs::metadata(path) {
+        Ok(meta) if meta.is_file() && meta.len() == data.len() as u64 => {
+            Ok(fs::read(path)? == data)
+        }
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Directory listings of one operation, so that a directory is read once.
 #[derive(Default)]
 struct Listings(HashMap<PathBuf, Vec<String>>);
@@ -200,25 +212,42 @@ impl PathTarget {
         })
     }
 
-    /// Whether a file of this attachment exists, under any sequence number.
-    fn present(&self, id: &MailId, filename: &str, listings: &mut Listings) -> io::Result<bool> {
-        let pattern = self.layout.render_any_seq(id, filename);
-        let dir_has_wildcard = pattern
-            .parent()
-            .is_some_and(|p| Layout::has_wildcard(&p.to_string_lossy()));
+    /// Whether this attachment is present: a file under the mail's own
+    /// name, or a file with the same name except for the sequence number
+    /// (older versions numbered attachments differently) **and the same
+    /// content**. The content check keeps a different mail of the same
+    /// second with an attachment of the same name from counting as present.
+    fn present(&self, id: &MailId, a: &Attachment, listings: &mut Listings) -> io::Result<bool> {
+        let own = self.layout.render(id, &a.filename);
+        let pattern = self.layout.render_any_seq(id, &a.filename);
         let (Some(parent), Some(last)) = (pattern.parent(), pattern.file_name()) else {
             return Ok(false);
         };
-        if dir_has_wildcard {
+        if Layout::has_wildcard(&parent.to_string_lossy()) {
             // Sequence number in a directory name: only the exact name.
-            return Ok(self.root.join(self.layout.render(id, filename)).exists());
+            return Ok(self.root.join(&own).exists());
         }
+        let own_name = own
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let last = last.to_string_lossy();
         let dir = self.root.join(parent);
-        Ok(listings
+        let candidates: Vec<String> = listings
             .names(&dir)?
             .iter()
-            .any(|name| Layout::matches(&last, name)))
+            .filter(|name| Layout::matches(&last, name))
+            .cloned()
+            .collect();
+        for name in candidates {
+            if id.has_seq() && name == own_name {
+                return Ok(true);
+            }
+            if same_content(&dir.join(&name), &a.data)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Relative paths of the attachments the target lacks.
@@ -226,7 +255,7 @@ impl PathTarget {
         let mut listings = Listings::default();
         let mut missing = Vec::new();
         for a in self.wanted(attachments) {
-            if !self.present(id, &a.filename, &mut listings)? {
+            if !self.present(id, a, &mut listings)? {
                 missing.push(self.layout.render(id, &a.filename));
             }
         }
@@ -324,8 +353,16 @@ impl Target for PathTarget {
                 if let Some(parent) = path.parent() {
                     create_dir_all_synced(parent, t.fsync)?;
                 }
-                // `false`: created concurrently in the meantime; never replaced.
-                write_new(&path, &a.data, t.fsync)?;
+                // Never replaced. `false`: the name exists already - written
+                // concurrently with the same content, or a different file
+                // (for example edited by a user) that is left as it is.
+                if !write_new(&path, &a.data, t.fsync)? && !same_content(&path, &a.data)? {
+                    tracing::warn!(
+                        mail = %id,
+                        path = %path.display(),
+                        "a different file already has this name; left as it is"
+                    );
+                }
             }
             Ok(())
         })
@@ -450,7 +487,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(
             dir.path().join("[2030-01-02] [10-20-30] [0007] scan.pdf"),
-            b"old",
+            b"%PDF-1.4 content",
+        )
+        .unwrap();
+        // Same name pattern, other content: belongs to another mail.
+        fs::write(
+            dir.path().join("[2030-01-02] [10-20-30] [0008] photo.png"),
+            b"another photo",
         )
         .unwrap();
         let t = create(
@@ -464,13 +507,50 @@ mod tests {
             Some(vec!["[2030-01-02] [10-20-30] [0000] photo.png".to_string()])
         );
         t.store(&m).await.unwrap();
-        assert_eq!(count_files(dir.path()), 2, "only the photo was added");
+        assert_eq!(count_files(dir.path()), 3, "only our photo was added");
         assert_eq!(
-            fs::read(dir.path().join("[2030-01-02] [10-20-30] [0007] scan.pdf")).unwrap(),
-            b"old",
+            fs::read(dir.path().join("[2030-01-02] [10-20-30] [0008] photo.png")).unwrap(),
+            b"another photo",
             "never overwritten"
         );
         assert_eq!(t.missing(&m).await.unwrap(), Some(vec![]));
+    }
+
+    #[tokio::test]
+    async fn same_second_same_name_from_another_mail_is_not_presence() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = create(
+            dir.path(),
+            "layout = \"[{date}] [{time}] [{seq}] {filename}\"",
+        );
+        let a = mail("2030-01-02_10-20-30_0001");
+        t.store(&a).await.unwrap();
+        // Another mail in the same second, same names, other content.
+        let raw = mail_builder::MessageBuilder::new()
+            .from("a@example.org")
+            .to("b@example.org")
+            .subject("t")
+            .text_body("x")
+            .attachment("application/pdf", "scan.pdf", &b"%PDF other"[..])
+            .write_to_vec()
+            .unwrap();
+        let b = Mail::new(
+            "2030-01-02_10-20-30_0002".parse().unwrap(),
+            jiff::Timestamp::now(),
+            Envelope::default(),
+            raw,
+        );
+        assert_eq!(
+            t.missing(&b).await.unwrap(),
+            Some(vec!["[2030-01-02] [10-20-30] [0002] scan.pdf".to_string()])
+        );
+        t.store(&b).await.unwrap();
+        assert_eq!(
+            fs::read(dir.path().join("[2030-01-02] [10-20-30] [0002] scan.pdf")).unwrap(),
+            b"%PDF other"
+        );
+        assert_eq!(t.missing(&a).await.unwrap(), Some(vec![]));
+        assert_eq!(t.missing(&b).await.unwrap(), Some(vec![]));
     }
 
     #[tokio::test]

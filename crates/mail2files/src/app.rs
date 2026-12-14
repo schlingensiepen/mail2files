@@ -213,6 +213,17 @@ async fn run(cli: Cli, config: Config, registry: Registry) -> ExitCode {
         } else {
             service.config().reconcile.window
         };
+        let _lock = if dry_run {
+            None
+        } else {
+            match service.lock() {
+                Ok(lock) => Some(lock),
+                Err(e) => {
+                    eprintln!("{e}; stop the service first, or use --dry-run");
+                    return ExitCode::from(EXIT_FAILURE);
+                }
+            }
+        };
         let report = service
             .reconcile(ReconcileOptions { window, dry_run })
             .await;

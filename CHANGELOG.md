@@ -26,8 +26,10 @@ what is missing.
   are read in place.
 - Reconcile: no receipts. For every mail in `reconcile.window` (default
   7 days) each target is asked which files it lacks; those are written.
-  Files are recognised whatever sequence number their name carries, so
-  attachments stored by older versions count as present.
+  A file counts as present under the mail's own name, or under another
+  sequence number with identical content, so attachments stored by older
+  versions are recognised and a different mail of the same second is not
+  mistaken for one already stored.
 - Target option `refill` is now `true` or `false`.
 - Plugin API: `Target::missing` replaces `Target::contains`; `Journal`
   has no record methods any more; `MailId` can be a legacy id without
@@ -38,6 +40,8 @@ what is missing.
 - `mail2files reconcile [--dry-run] [--all | --window <DURATION>]`:
   one pass, or a dry run that lists every write it would do.
 - `reconcile.window`.
+- The state directory is locked while the service runs; a one-shot
+  `mail2files reconcile` that writes refuses to run beside it.
 
 ### Removed
 
