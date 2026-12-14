@@ -8,16 +8,16 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.9.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/schlingensiepen/mail2files"
 rust-version = "1.98"
 
 [workspace.dependencies]
-mail2files-core = { path = "crates/mail2files-core", version = "0.1.0" }
-mail2files-target-trail = { path = "crates/mail2files-target-trail", version = "0.1.0" }
-mail2files-target-path = { path = "crates/mail2files-target-path", version = "0.1.0" }
+mail2files-core = { path = "crates/mail2files-core", version = "0.9.0" }
+mail2files-target-trail = { path = "crates/mail2files-target-trail", version = "0.9.0" }
+mail2files-target-path = { path = "crates/mail2files-target-path", version = "0.9.0" }
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal", "fs"] }
 smtp-proto = "=0.2.5"
 mail-parser = "1.0"

@@ -1,0 +1,3 @@
+# Creates the service user. Install as /usr/lib/sysusers.d/mail2files.conf
+# and run `systemd-sysusers`.
+u mail2files - "mail2files SMTP gateway" /var/lib/mail2files /usr/sbin/nologin

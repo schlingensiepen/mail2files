@@ -230,9 +230,35 @@ the target counts as unavailable until it answers again.
 
 ## Operation
 
-**systemd:** `packaging/systemd/mail2files.service` runs the binary as user
-`mail2files` with `Type=notify`, validates the configuration before start
-and may bind port 25 via `CAP_NET_BIND_SERVICE`.
+**Foreground:** `mail2files --config mail2files.toml` runs in the
+foreground and logs to stderr (`MAIL2FILES_LOG=debug` for more detail);
+stop it with Ctrl-C or SIGTERM. This is enough for a quick test or for
+any process supervisor.
+
+**systemd:** every release has a static Linux binary
+(`mail2files-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz`, with a SHA-256
+file). As root:
+
+```sh
+tar xzf mail2files-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz
+cd mail2files-vX.Y.Z-x86_64-unknown-linux-musl
+./install.sh                      # binary, unit, service user, example config
+$EDITOR /etc/mail2files/mail2files.toml
+mail2files --check-config
+systemctl enable --now mail2files
+journalctl -u mail2files -f
+```
+
+The unit (`packaging/systemd/mail2files.service`) runs the binary as the
+unprivileged user `mail2files` (created via `systemd-sysusers`) with
+`Type=notify`: it reports readiness and its status (`systemctl status`),
+validates the configuration before every start, restarts after a crash,
+and has a watchdog (`WatchdogSec=60s`; the service sends a keep-alive
+every 30 s). Logs go to the journal without duplicate timestamps. Port 25
+can be bound via `CAP_NET_BIND_SERVICE`. The target directories must be
+writable for the user `mail2files` (for example via group permissions or
+an ACL: `setfacl -m u:mail2files:rwx /srv/scans`). Updating means
+installing a newer archive and `systemctl restart mail2files`.
 
 **Container:**
 
@@ -262,6 +288,13 @@ The imported mails are marked as delivered to all configured targets (use
 `--no-mark-delivered` to have them delivered again). Repeating the import
 is harmless. Attachment files written by older versions are recognised by
 the `path` type and are not duplicated.
+
+Older versions wrote attachments flat into each folder as
+`[YYYY-MM-DD] [HH-MM-SS] [NNNN] name`. To keep that naming, use the
+layout `[{date}] [{time}] [{seq}] {filename}`; to start one folder per
+year, use for example `Scans-{year}/[{date}] [{time}] [{seq}] {filename}`.
+Older versions counted `NNNN` per attachment, mail2files counts per mail;
+names stay unique because they also contain the attachment name.
 
 ## Building a derived binary in a separate repository
 

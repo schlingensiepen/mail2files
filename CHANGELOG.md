@@ -12,7 +12,9 @@ API, including the plugin API in `mail2files::core`; patch releases
 tag. The configuration file format and the on-disk formats of the trails
 follow the same rule; incompatible changes are listed here.
 
-## [Unreleased]
+## [0.9.0] — 2026-12-14
+
+Feature complete for 1.0; released for a trial run.
 
 ### Changed
 
@@ -27,6 +29,11 @@ follow the same rule; incompatible changes are listed here.
   unique names; clashes get a hex Unix millisecond suffix.
 - `Layout::parse_allow_ambiguous`, `Layout::is_unique` and
   `Layout::match_path`.
+- Release archives with a static Linux binary (musl), the systemd unit,
+  a sysusers file, `install.sh` and the example configuration.
+- systemd watchdog (`WatchdogSec=60s`) and status messages.
+- Logs without ANSI colours when stderr is not a terminal, and without
+  timestamps under the journal.
 
 ## [0.1.0] — 2026-12-14
 

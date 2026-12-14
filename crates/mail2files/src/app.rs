@@ -126,12 +126,38 @@ fn load(path: &Path) -> Result<Config, ExitCode> {
 }
 
 fn init_logging() {
+    use std::io::IsTerminal;
     let filter = tracing_subscriber::EnvFilter::try_from_env("MAIL2FILES_LOG")
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
+    let builder = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
-        .try_init();
+        .with_writer(std::io::stderr)
+        .with_ansi(std::io::stderr().is_terminal());
+    // Under systemd the journal adds its own timestamps.
+    if std::env::var_os("JOURNAL_STREAM").is_some() {
+        let _ = builder.without_time().try_init();
+    } else {
+        let _ = builder.try_init();
+    }
+}
+
+/// Sends `WATCHDOG=1` at half the interval systemd asks for
+/// (`WatchdogSec=`). The ticks come from the async runtime, so a stalled
+/// runtime makes systemd restart the service.
+fn spawn_watchdog() {
+    let Some(interval) = sd_notify::watchdog_enabled() else {
+        return;
+    };
+    let period = (interval / 2).max(std::time::Duration::from_millis(500));
+    info!(?interval, "systemd watchdog enabled");
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(period);
+        loop {
+            ticker.tick().await;
+            let _ = sd_notify::notify(&[sd_notify::NotifyState::Watchdog]);
+        }
+    });
 }
 
 async fn run(cli: Cli, config: Config, registry: Registry) -> ExitCode {
@@ -190,12 +216,23 @@ async fn run(cli: Cli, config: Config, registry: Registry) -> ExitCode {
             return ExitCode::from(EXIT_FAILURE);
         }
     };
-    if let Ok(addr) = bound.local_addr() {
-        info!(%addr, "listening");
-    }
-    let _ = sd_notify::notify(&[sd_notify::NotifyState::Ready]);
+    let status = match bound.local_addr() {
+        Ok(addr) => {
+            info!(%addr, version = env!("CARGO_PKG_VERSION"), "listening");
+            format!("listening on {addr}")
+        }
+        Err(_) => "listening".to_string(),
+    };
+    let _ = sd_notify::notify(&[
+        sd_notify::NotifyState::Ready,
+        sd_notify::NotifyState::Status(&status),
+    ]);
+    spawn_watchdog();
     bound.run(shutdown_signal()).await;
-    let _ = sd_notify::notify(&[sd_notify::NotifyState::Stopping]);
+    let _ = sd_notify::notify(&[
+        sd_notify::NotifyState::Stopping,
+        sd_notify::NotifyState::Status("stopping"),
+    ]);
     ExitCode::SUCCESS
 }
 
