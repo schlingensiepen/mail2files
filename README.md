@@ -48,8 +48,16 @@ Logging goes to stderr; the level is set with `MAIL2FILES_LOG`
 
 1. The SMTP session receives the complete message (size limit
    `server.max_message_size`, optional client network allow-list).
-2. The mail gets an id `YYYY-MM-DD_HH-MM-SS_NNNN` (local time plus a
-   sequence number that survives restarts).
+2. The mail gets an id: the instant of acceptance in UTC with
+   milliseconds plus the first 8 hex digits of the SHA-256 of the
+   message, `YYYY-MM-DD_HH-MM-SS.mmmZ_hhhhhhhh`. Instants strictly
+   increase (a clock that stands still or steps back is stepped over),
+   and no two have the same local time to the millisecond, also in the
+   hour that repeats when daylight saving time ends. The hash makes every
+   name unique even if an instant repeats (for example after a restart
+   with the clock set back while the trail with the last mail is
+   unreachable), and lets every copy be checked. The message itself is
+   never changed.
 3. The mail is written to **all trails**. As soon as
    `acceptance.min_trails` succeeded, the client gets
    `250 Ok: queued as <id>`; slower trails finish in the background.
@@ -58,9 +66,7 @@ Logging goes to stderr; the level is set with `MAIL2FILES_LOG`
    least 24 hours and as long as any copy remains) and every copy is
    removed, including copies that a hanging trail writes late. While the
    acceptance of a mail is undecided, the reconcile worker leaves it
-   alone. If an id is already used by a
-   different mail (for example after the counter state was lost), nothing
-   is overwritten and the mail gets a new id.
+   alone. A trail file is never overwritten by a different mail.
 4. In the background, the attachments are delivered to every other target.
    Failures trigger the reconcile worker.
 
@@ -80,7 +86,7 @@ Durations are written like `30s`, `15m`, `1h30m`, `7d`, `2w`; sizes like
 | `hostname` | `mail2files` | Name in the SMTP greeting |
 | `max_message_size` | `32 MiB` | Largest accepted message |
 | `allowed_networks` | `[]` (all) | Allowed client networks in CIDR notation |
-| `state_dir` | `/var/lib/mail2files` | Sequence counter and ids of rejected mails |
+| `state_dir` | `/var/lib/mail2files` | Lock and ids of rejected mails |
 | `idle_timeout` | `5m` | Idle timeout of a session |
 | `max_connections` | `32` | Concurrent sessions |
 | `max_connections_per_ip` | `8` | Concurrent sessions per client address |
@@ -124,10 +130,14 @@ silently writing into the empty mount point.
 ### Type `trail`
 
 A flat folder with one file per mail,
-`[YYYY-MM-DD] [HH-MM-SS] [NNNN] scan.eml`, holding the raw message as
-received. Nothing else is stored there. Files of older versions without
-sequence number (`[YYYY-MM-DD] [HH-MM-SS] scan.eml`) are read as well;
-other files in the folder are ignored. At least one trail is required.
+`[YYYY-MM-DD] [HH-MM-SS.mmmZ] [hhhhhhhh] scan.eml` (instant in UTC, content
+hash), holding the raw message exactly as received. Nothing else is stored
+there. Every other file in the folder (for example the trail of an older
+version) is ignored and left as it is. At least one trail is required.
+
+A copy whose content does not match the hash in its name is never used:
+an incomplete one (a strict beginning of a good copy in another trail) is
+replaced, any other is reported and left as it is.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -141,7 +151,7 @@ Stores the attachments of each mail.
 | Key | Default | Meaning |
 |---|---|---|
 | `path` | — | Root directory (absolute, must exist) |
-| `layout` | `{year}/[{date}] [{time}] [{seq}] {filename}` | Relative path of each file |
+| `layout` | `{year}/[{date}] [{time}.{ms}] [{hash}] {filename}` | Relative path of each file |
 | `filter` | `[]` (all) | Extensions (`"pdf"`) or MIME types (`"application/pdf"`, `"image/*"`) |
 | `fsync` | `true` | Sync files and directories after writing |
 | `allow_ambiguous_layout` | `false` | Force a layout that does not produce unique names (see below) |
@@ -157,39 +167,32 @@ without hard links (some SMB/CIFS shares) new files are created by
 check-and-rename; a warning is logged once.
 
 Existing files are never deleted, and overwritten in one case only: a
-file under an attachment's name (its own sequence number; for a mail of an
-older version without one, any) that holds a
-strict beginning of the attachment, that is an empty or cut-off file left
-by an earlier failed write, is replaced in place by the complete file from
-the trail. A file of any other content is left as it is. Writing a mail
-into a trail likewise replaces an incomplete copy of that mail.
+file under an attachment's name that holds a strict beginning of the
+attachment, that is an empty or cut-off file left by an earlier failed
+write, is replaced in place by the complete file from the trail. A file of
+any other content is left as it is.
 
 Layout placeholders: `{year}`, `{month}`, `{day}`, `{date}` (`YYYY-MM-DD`),
-`{time}` (`HH-MM-SS`), `{seq}` (`NNNN`), `{id}`, `{filename}`, `{stem}`,
-`{ext}`. Directory parts may use placeholders too, so a layout like
-`Scans-{year}/[{date}] [{time}] [{seq}] {filename}` starts a new folder
-every year. The file name part must contain `{filename}` (or `{stem}`).
+`{time}` (`HH-MM-SS`) and `{ms}` (`mmm`) in local time (system time zone),
+`{hash}` (`hhhhhhhh`), `{id}`, `{filename}`, `{stem}`, `{ext}`. Directory
+parts may use placeholders too, so a layout like
+`Scans-{year}/[{date}] [{time}.{ms}] [{hash}] {filename}` starts a new
+folder every year. The file name part must contain `{filename}` (or
+`{stem}`).
 
-**Presence.** An attachment counts as present when a file with its
-rendered name exists, or a file whose name differs only in the four digits
-of the sequence number **and** whose content is identical. Older versions
-numbered every attachment separately, and their trails have no number at
-all; this rule recognises their files, so nothing is stored twice, while a
-different mail of the same second with an attachment of the same name is
-still stored. A mail from a trail without sequence number that is missing
-in a target is written with `0000`. If `{seq}` appears in a directory part
-of the layout, only the exact name counts. Names are compared after
-sanitizing (see above); attachments whose names the old version wrote
-unsanitized are not recognised — the dry run shows them.
-
-The layout must produce unique names: somewhere in the path it needs
-`{id}`, or the date (`{date}`, or `{year}`, `{month}` and `{day}`),
-`{time}` and `{seq}`. `--check-config` rejects other layouts. Setting
+**Unique names.** Every name is derived from the mail id, and the layout
+must contain all of it: `{id}`, or the date (`{date}`, or `{year}`,
+`{month}` and `{day}`), `{time}`, `{ms}` and `{hash}`. Then a name never
+stands for two mails, and an attachment is present exactly when its file
+exists. `--check-config` rejects other layouts. Setting
 `allow_ambiguous_layout = true` forces them anyway: a name clash with a
 file of different content is then resolved by appending the Unix time in
 milliseconds as hex to the stem (`scan-19b2f1c3a80.pdf`). Such a target
 cannot tell which mails it holds; every pass stores the mails of the
 window again (identical files are recognised and kept).
+
+Files that the layout does not produce (for example written by an older
+version) are ignored and never touched.
 
 ## Reconcile semantics
 
@@ -200,20 +203,21 @@ unavailable target comes back.
 
 1. **Trails fill each other.** Every mail present in any reachable trail is
    copied, under the same file name, into the reachable trails that lack
-   it. This always covers all mails.
+   it. This always covers all mails. Only a copy that matches the hash in
+   its name is used (see *Type `trail`*).
 2. **Targets get what they lack.** For every mail in the window
    (`reconcile.window`, default the last 7 days; newest first) and every
-   target with `refill = true`, mail2files works out which files the
-   target should hold and writes those that are missing (see *Presence*
-   above), and replaces incomplete files. Nothing is ever deleted, so a
-   file removed, moved or renamed in a target within the window is
-   written again. If the trails disagree, the longest copy of a mail is
-   the source, so an incomplete trail file is never delivered.
+   target with `refill = true`, mail2files derives the names the target
+   should hold, writes the files that are missing and replaces incomplete
+   ones. Nothing is ever deleted, so a file removed, moved or renamed in a
+   target within the window is written again.
 3. **Dry run.** `mail2files reconcile --dry-run` runs the same pass but
    only prints every write it would do (`would write <target> <mail>
-   <path>`; a replaced incomplete file is marked `repair`) and a summary. `--all` checks every mail in the trails instead
-   of the window, `--window 30d` another window. Use it before the first
-   start on existing folders to see that existing files are recognised.
+   <path>`; a replaced incomplete file is marked `repair`), every file it
+   cannot name (`cannot map ...`) and a summary. `--all` checks every mail
+   in the trails instead of the window, `--window 30d` another window. Use
+   it before the first start on existing folders to see that existing
+   files are recognised.
 
 A mail the MIME parser cannot handle is kept in the trails but not
 delivered to other targets. A mail that fails (for example because the
@@ -299,17 +303,11 @@ should listen on port 2525.
 
 ### Migrating from an older version
 
-No import is needed. Point a `trail` target at the old trail folder: its
-`[YYYY-MM-DD] [HH-MM-SS] scan.eml` files are read as they are, new mails
-are added next to them, and other files there are ignored.
-
-Older versions wrote attachments flat into each folder as
-`[YYYY-MM-DD] [HH-MM-SS] [NNNN] name`. To keep that naming, use the
-layout `[{date}] [{time}] [{seq}] {filename}`; to start one folder per
-year, use for example `Scans-{year}/[{date}] [{time}] [{seq}] {filename}`.
-Before the first start, check with
-`mail2files reconcile --dry-run --all` that the existing files are
-recognised: it should list only real gaps.
+Nothing needs to be converted. Trail and target folders of an older
+version can be used as they are: their files do not follow the current
+names, so they are ignored and left untouched, and new mails are added
+next to them. Choose a layout close to the old naming if you like, for
+example `[{date}] [{time}.{ms}] [{hash}] {filename}`.
 
 ## Building a derived binary in a separate repository
 

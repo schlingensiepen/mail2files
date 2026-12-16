@@ -12,6 +12,37 @@ API, including the plugin API in `mail2files::core`; patch releases
 tag. The configuration file format and the on-disk formats of the trails
 follow the same rule; incompatible changes are listed here.
 
+## [0.9.3] — 2026-12-16
+
+Names are derived from the mail alone and are unique by construction.
+Incompatible with the trail and target names of all earlier versions:
+their files are ignored and never touched.
+
+### Changed
+
+- Mail ids are the instant of acceptance in UTC with milliseconds plus the
+  first 8 hex digits of the SHA-256 of the message:
+  `YYYY-MM-DD_HH-MM-SS.mmmZ_hhhhhhhh`. The sequence counter and its state
+  file are gone. No two ids have the same local time to the millisecond
+  (also in the hour repeated at the end of daylight saving time); within
+  a run, ids increase. The hash keeps names unique even if an instant
+  repeats, for example after a restart with the clock set back while the
+  trail holding the last mail is unreachable.
+- Trail file names: `[YYYY-MM-DD] [HH-MM-SS.mmmZ] [hhhhhhhh] scan.eml`. The
+  message is stored unchanged. A copy that does not match the hash in its
+  name is never used; an incomplete one is replaced from a good copy, any
+  other is reported (`damaged trail copies`). Every other file in a trail
+  folder, including trails of earlier versions, is ignored.
+- Layouts: new placeholders `{ms}` and `{hash}`; a layout must contain the
+  date, `{time}`, `{ms}` and `{hash}` (or `{id}`). Default
+  `{year}/[{date}] [{time}.{ms}] [{hash}] {filename}`. `{seq}` is gone.
+  An attachment is present exactly when its file exists; files of other
+  names are never touched.
+- `Target::missing` returns `Missing { writes, unmappable }`; the reconcile
+  report lists `unmappable` and `damaged_trail_copies`.
+- A `rejected.json` that cannot be read is reported instead of silently
+  ignored.
+
 ## [0.9.2] — 2026-12-16
 
 ### Changed

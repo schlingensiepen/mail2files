@@ -2,133 +2,175 @@
 
 use std::{fmt, str::FromStr, sync::Arc};
 
-use jiff::civil::DateTime;
+use jiff::{Timestamp, civil::DateTime, tz::TimeZone};
 use mail_parser::MessageParser;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use crate::record::{MailRecord, received_from_id};
 
-/// Identifier of an accepted mail: local receive time (seconds) plus a
-/// sequence number `0000`–`9999`.
+/// Identifier of an accepted mail: the instant of acceptance in
+/// milliseconds and the first 8 hex digits of the SHA-256 of the raw mail
+/// ([`MailId::hash`]). Every file name contains both, so a name never
+/// stands for two different mails, and every copy can be checked.
 ///
-/// Textual form: `YYYY-MM-DD_HH-MM-SS_NNNN`. Ordering is chronological.
-/// Mails written by the oldest versions have no sequence number
-/// ([`MailId::legacy`], textual form `YYYY-MM-DD_HH-MM-SS`).
+/// Textual form `YYYY-MM-DD_HH-MM-SS.mmmZ_hhhhhhhh` (UTC). Ordering is
+/// chronological. An id without hash (`YYYY-MM-DD_HH-MM-SS.mmmZ`) exists
+/// only until [`Mail::new`] adds it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MailId {
-    time: DateTime,
-    seq: Option<u16>,
+    at: Timestamp,
+    hash: Option<u32>,
 }
 
-/// Highest sequence number plus one; sequence numbers wrap around.
-pub const SEQ_MODULO: u16 = 10_000;
+/// The first 8 hex digits of the SHA-256 of `raw`, as a number.
+pub fn short_hash(raw: &[u8]) -> u32 {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(raw);
+    u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]])
+}
+
+/// Parses `hhhhhhhh` (8 lower-case hex digits).
+pub fn parse_hash(text: &str) -> Option<u32> {
+    if text.len() != 8
+        || !text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    u32::from_str_radix(text, 16).ok()
+}
 
 impl MailId {
-    /// Creates an id; sub-second parts of `time` are dropped.
-    pub fn new(time: DateTime, seq: u16) -> Result<Self, String> {
-        if seq >= SEQ_MODULO {
-            return Err(format!("sequence number {seq} out of range"));
-        }
-        let time = time
-            .with()
-            .subsec_nanosecond(0)
-            .build()
-            .map_err(|e| e.to_string())?;
-        Ok(MailId {
-            time,
-            seq: Some(seq),
-        })
+    /// Creates an id for an instant; sub-millisecond parts are dropped.
+    pub fn at(instant: Timestamp) -> Self {
+        let at = Timestamp::from_millisecond(instant.as_millisecond()).expect("in range");
+        MailId { at, hash: None }
     }
 
-    /// An id without sequence number, for mails of the oldest versions.
-    pub fn legacy(time: DateTime) -> Result<Self, String> {
-        let mut id = MailId::new(time, 0)?;
-        id.seq = None;
-        Ok(id)
-    }
-
-    /// Builds an id from date (`YYYY-MM-DD`) and time (`HH-MM-SS`) texts
-    /// and an optional sequence number text (`NNNN`).
-    pub fn from_texts(date: &str, time: &str, seq: Option<&str>) -> Option<Self> {
-        match seq {
-            Some(seq) => MailId::from_parts(date, time, seq),
-            None => MailId::from_parts(date, time, "0000").map(|id| MailId { seq: None, ..id }),
+    /// The same id with the content hash (see [`short_hash`]).
+    pub fn with_hash(self, hash: u32) -> Self {
+        MailId {
+            hash: Some(hash),
+            ..self
         }
     }
 
-    /// Builds an id from separate date (`YYYY-MM-DD`), time (`HH-MM-SS`)
-    /// and sequence (`NNNN`) texts.
-    pub fn from_parts(date: &str, time: &str, seq: &str) -> Option<Self> {
-        let (y, mo, d) = split3(date, '-')?;
-        let (h, mi, s) = split3(time, '-')?;
-        if y.len() != 4 || [mo, d, h, mi, s].iter().any(|p| p.len() != 2) || seq.len() != 4 {
-            return None;
-        }
-        if !seq.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let dt = DateTime::new(
-            y.parse().ok()?,
-            mo.parse().ok()?,
-            d.parse().ok()?,
-            h.parse().ok()?,
-            mi.parse().ok()?,
-            s.parse().ok()?,
-            0,
-        )
-        .ok()?;
-        MailId::new(dt, seq.parse().ok()?).ok()
+    /// The content hash.
+    pub fn hash(&self) -> Option<u32> {
+        self.hash
     }
 
-    /// Local receive time.
-    pub fn time(&self) -> DateTime {
-        self.time
+    /// `hhhhhhhh`, the content hash in lower-case hex (empty without one).
+    pub fn hash_text(&self) -> String {
+        self.hash.map(|h| format!("{h:08x}")).unwrap_or_default()
     }
 
-    /// Sequence number (`0` for a legacy id without one).
-    pub fn seq(&self) -> u16 {
-        self.seq.unwrap_or(0)
+    /// The instant of acceptance.
+    pub fn timestamp(&self) -> Timestamp {
+        self.at
     }
 
-    /// Whether the id carries a sequence number.
-    pub fn has_seq(&self) -> bool {
-        self.seq.is_some()
+    /// Local date and time in the system time zone.
+    pub fn local(&self) -> DateTime {
+        self.local_in(&TimeZone::system())
     }
 
-    /// `YYYY`
+    /// Local date and time in `tz`.
+    pub fn local_in(&self, tz: &TimeZone) -> DateTime {
+        self.at.to_zoned_datetime(tz.clone()).datetime()
+    }
+
+    /// The milliseconds.
+    pub fn millis(&self) -> u16 {
+        self.at.subsec_millisecond() as u16
+    }
+
+    /// `YYYY` (local)
     pub fn year(&self) -> String {
-        format!("{:04}", self.time.year())
+        format!("{:04}", self.local().year())
     }
 
-    /// `MM`
+    /// `MM` (local)
     pub fn month(&self) -> String {
-        format!("{:02}", self.time.month())
+        format!("{:02}", self.local().month())
     }
 
-    /// `DD`
+    /// `DD` (local)
     pub fn day(&self) -> String {
-        format!("{:02}", self.time.day())
+        format!("{:02}", self.local().day())
     }
 
-    /// `YYYY-MM-DD`
+    /// `YYYY-MM-DD` (local)
     pub fn date(&self) -> String {
-        format!("{}-{}-{}", self.year(), self.month(), self.day())
+        date_text(self.local())
     }
 
-    /// `HH-MM-SS`
+    /// `HH-MM-SS` (local)
     pub fn clock(&self) -> String {
-        format!(
-            "{:02}-{:02}-{:02}",
-            self.time.hour(),
-            self.time.minute(),
-            self.time.second()
+        clock_text(self.local())
+    }
+
+    /// `mmm`, the milliseconds.
+    pub fn millis_text(&self) -> String {
+        format!("{:03}", self.millis())
+    }
+
+    /// UTC `YYYY-MM-DD` and `HH-MM-SS.mmm`.
+    pub fn utc_texts(&self) -> (String, String) {
+        let utc = self.at.to_zoned_datetime(TimeZone::UTC).datetime();
+        (
+            date_text(utc),
+            format!("{}.{}", clock_text(utc), self.millis_text()),
         )
     }
 
-    /// `NNNN` (`0000` for a legacy id).
-    pub fn seq_text(&self) -> String {
-        format!("{:04}", self.seq())
+    /// Builds an id from UTC texts `YYYY-MM-DD` and `HH-MM-SS.mmm`.
+    pub fn from_utc_texts(date: &str, time: &str) -> Option<Self> {
+        let (clock, millis) = time.split_once('.')?;
+        if millis.len() != 3 || !millis.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let civil = civil_from_texts(date, clock)?
+            .with()
+            .millisecond(millis.parse().ok()?)
+            .build()
+            .ok()?;
+        let at = civil.to_zoned_datetime(TimeZone::UTC).ok()?.timestamp();
+        Some(MailId::at(at))
     }
+}
+
+fn date_text(t: DateTime) -> String {
+    format!("{:04}-{:02}-{:02}", t.year(), t.month(), t.day())
+}
+
+fn clock_text(t: DateTime) -> String {
+    format!("{:02}-{:02}-{:02}", t.hour(), t.minute(), t.second())
+}
+
+fn civil_from_texts(date: &str, time: &str) -> Option<DateTime> {
+    let (y, mo, d) = split3(date, '-')?;
+    let (h, mi, s) = split3(time, '-')?;
+    if y.len() != 4 || [mo, d, h, mi, s].iter().any(|p| p.len() != 2) {
+        return None;
+    }
+    if ![y, mo, d, h, mi, s]
+        .iter()
+        .all(|p| p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    DateTime::new(
+        y.parse().ok()?,
+        mo.parse().ok()?,
+        d.parse().ok()?,
+        h.parse().ok()?,
+        mi.parse().ok()?,
+        s.parse().ok()?,
+        0,
+    )
+    .ok()
 }
 
 fn split3(text: &str, sep: char) -> Option<(&str, &str, &str)> {
@@ -142,11 +184,12 @@ fn split3(text: &str, sep: char) -> Option<(&str, &str, &str)> {
 
 impl fmt::Display for MailId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.has_seq() {
-            write!(f, "{}_{}_{}", self.date(), self.clock(), self.seq_text())
-        } else {
-            write!(f, "{}_{}", self.date(), self.clock())
+        let (date, time) = self.utc_texts();
+        write!(f, "{date}_{time}Z")?;
+        if self.hash.is_some() {
+            write!(f, "_{}", self.hash_text())?;
         }
+        Ok(())
     }
 }
 
@@ -156,8 +199,14 @@ impl FromStr for MailId {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let parts: Vec<&str> = s.split('_').collect();
         let id = match parts.as_slice() {
-            [date, time, seq] => MailId::from_parts(date, time, seq),
-            [date, time] => MailId::from_texts(date, time, None),
+            [date, time] => time
+                .strip_suffix('Z')
+                .and_then(|time| MailId::from_utc_texts(date, time)),
+            [date, time, hash] => time
+                .strip_suffix('Z')
+                .and_then(|time| MailId::from_utc_texts(date, time))
+                .zip(parse_hash(hash))
+                .map(|(id, hash)| id.with_hash(hash)),
             _ => None,
         };
         id.ok_or_else(|| format!("invalid mail id {s:?}"))
@@ -217,7 +266,13 @@ pub struct Mail {
 impl Mail {
     /// Creates a new mail at intake time: extracts the attachments and builds
     /// its metadata.
+    /// An id without hash gets the hash of `raw`.
     pub fn new(id: MailId, received: jiff::Timestamp, envelope: Envelope, raw: Vec<u8>) -> Self {
+        let id = if id.hash().is_some() {
+            id
+        } else {
+            id.with_hash(short_hash(&raw))
+        };
         let extracted = extract_attachments_checked(&raw);
         let parse_failed = extracted.is_none();
         let attachments = extracted.unwrap_or_default();
@@ -245,7 +300,18 @@ impl Mail {
     /// for refilling targets. The receive time is derived from the id; the
     /// envelope is not known.
     pub fn from_trail(id: MailId, raw: Vec<u8>) -> Self {
-        Mail::new(id, received_from_id(id), Envelope::default(), raw)
+        let mut mail = Mail::new(id, received_from_id(id), Envelope::default(), raw);
+        mail.record.id = id;
+        mail
+    }
+
+    /// Whether the raw mail matches the hash of its id (always true for an
+    /// id without hash). A copy that does not match is damaged.
+    pub fn hash_matches(&self) -> bool {
+        self.record
+            .id
+            .hash()
+            .is_none_or(|h| h == short_hash(&self.raw))
     }
 
     /// Whether the MIME parser failed on this mail. Such a mail is kept in
@@ -427,31 +493,58 @@ mod tests {
 
     #[test]
     fn id_roundtrip_and_order() {
-        let a: MailId = "2030-01-02_10-20-30_0042".parse().unwrap();
-        assert_eq!(a.to_string(), "2030-01-02_10-20-30_0042");
-        assert_eq!(a.date(), "2030-01-02");
-        assert_eq!(a.clock(), "10-20-30");
-        assert_eq!(a.seq(), 42);
-        let b: MailId = "2030-01-02_10-20-30_0043".parse().unwrap();
-        let c: MailId = "2030-01-02_10-20-31_0000".parse().unwrap();
+        let a: MailId = "2030-01-02_10-20-30.042Z_0badcafe".parse().unwrap();
+        assert_eq!(a.to_string(), "2030-01-02_10-20-30.042Z_0badcafe");
+        assert_eq!(a.utc_texts(), ("2030-01-02".into(), "10-20-30.042".into()));
+        assert_eq!((a.millis(), a.millis_text()), (42, "042".to_string()));
+        assert_eq!(a.hash_text(), "0badcafe");
+        let b: MailId = "2030-01-02_10-20-30.043Z_00000000".parse().unwrap();
+        let c: MailId = "2030-01-02_10-20-31.000Z".parse().unwrap();
         assert!(a < b && b < c);
-        assert!("2030-13-02_10-20-30_0042".parse::<MailId>().is_err());
-        assert!("2030-01-02_10-20-30_86".parse::<MailId>().is_err());
-        assert!("2030-01-02-10-20-30-0042".parse::<MailId>().is_err());
+        for bad in [
+            "2030-13-02_10-20-30.042Z_0badcafe",
+            "2030-01-02_10-20-30.42Z",
+            "2030-01-02_10-20-30_0042",
+            "2030-01-02_10-20-30",
+            "2030-01-02_10-20-30.042Z_0BADCAFE",
+            "2030-01-02_10-20-30.042Z_badcafe",
+            "2030-01-02-10-20-30.042Z",
+        ] {
+            assert!(bad.parse::<MailId>().is_err(), "{bad}");
+        }
         let json = serde_json::to_string(&a).unwrap();
         assert_eq!(serde_json::from_str::<MailId>(&json).unwrap(), a);
     }
 
     #[test]
-    fn legacy_ids_without_sequence() {
-        let l: MailId = "2030-01-02_10-20-30".parse().unwrap();
-        assert!(!l.has_seq());
-        assert_eq!(l.to_string(), "2030-01-02_10-20-30");
-        assert_eq!(l.seq_text(), "0000");
-        let with: MailId = "2030-01-02_10-20-30_0000".parse().unwrap();
-        assert_ne!(l, with);
-        assert!(l < with);
-        assert_eq!(MailId::from_texts("2030-01-02", "10-20-30", None), Some(l));
+    fn local_time_follows_the_time_zone() {
+        let berlin = TimeZone::get("Europe/Berlin").unwrap();
+        // Winter: UTC+1, summer: UTC+2.
+        let winter: MailId = "2030-01-02_10-20-30.042Z".parse().unwrap();
+        assert_eq!(
+            winter.local_in(&berlin).to_string(),
+            "2030-01-02T11:20:30.042"
+        );
+        let summer: MailId = "2030-07-02_10-20-30.042Z".parse().unwrap();
+        assert_eq!(
+            summer.local_in(&berlin).to_string(),
+            "2030-07-02T12:20:30.042"
+        );
+    }
+
+    #[test]
+    fn new_mails_get_the_hash_of_their_content() {
+        let id: MailId = "2030-01-02_10-20-30.042Z".parse().unwrap();
+        let m = Mail::new(
+            id,
+            jiff::Timestamp::now(),
+            Envelope::default(),
+            b"x".to_vec(),
+        );
+        assert_eq!(m.id().hash(), Some(short_hash(b"x")));
+        assert!(m.hash_matches());
+        let forged = Mail::from_trail(m.id(), b"y".to_vec());
+        assert!(!forged.hash_matches());
     }
 
     #[test]

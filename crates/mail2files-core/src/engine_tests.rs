@@ -59,7 +59,7 @@ async fn accept_writes_trails_then_delivers() {
         .unwrap();
     let a = service.engine().accept(env(), raw("one")).await.unwrap();
     let b = service.engine().accept(env(), raw("two")).await.unwrap();
-    assert_eq!(b.seq(), (a.seq() + 1) % 10_000);
+    assert!(b > a);
     settle(&service).await;
     for trail in ["trail-a", "trail-b"] {
         let j = fx.journal(trail);
@@ -138,7 +138,7 @@ async fn trails_fill_each_other() {
 }
 
 #[tokio::test]
-async fn counter_persists_and_reseeds_from_trails() {
+async fn ids_need_no_state_and_a_future_trail_mail_does_not_drag_them() {
     let fx = Fixture::new();
     let state = tempfile::tempdir().unwrap();
     let cfg = config(state.path(), "", TWO_TRAILS_ONE_SINK);
@@ -146,20 +146,16 @@ async fn counter_persists_and_reseeds_from_trails() {
     let a = service.engine().accept(env(), raw("a")).await.unwrap();
     settle(&service).await;
     drop(service);
+    assert!(
+        !state.path().join("counter").exists(),
+        "no state file for ids"
+    );
 
+    // A mail in the trail from the future (clock set back since).
+    let future = put(&fx.journal("trail-b"), "2099-01-01_00-00-00.000Z", "future");
     let service = build_from_toml(&cfg, &fx.registry).await.unwrap();
     let b = service.engine().accept(env(), raw("b")).await.unwrap();
-    assert_eq!(b.seq(), a.seq() + 1);
-    settle(&service).await;
-    drop(service);
-
-    std::fs::remove_file(state.path().join("counter")).unwrap();
-    let service = build_from_toml(&cfg, &fx.registry).await.unwrap();
-    assert_eq!(
-        service.engine().next_seq(),
-        b.seq() + 1,
-        "seeded from newest trail id"
-    );
+    assert!(a < b && b < future, "new ids follow the clock");
 }
 
 #[tokio::test]
@@ -261,17 +257,39 @@ type = "mem"
 }
 
 #[tokio::test]
-async fn counter_failure_is_a_temporary_error() {
-    // M4: the counter runs on a blocking thread; its failure yields 451.
+async fn same_instant_after_restart_with_other_trail_gives_another_name() {
+    // Only trail A was reachable when the last mail came in; after a
+    // restart with the clock set back only trail B is, and the new mail
+    // gets exactly the same instant. The content hash keeps the names
+    // apart; once A is back, both trails hold both mails.
     let fx = Fixture::new();
     let state = tempfile::tempdir().unwrap();
-    let service = build_from_toml(&config(state.path(), "", TWO_TRAILS_ONE_SINK), &fx.registry)
-        .await
-        .unwrap();
-    let counter = state.path().join("counter");
-    std::fs::remove_file(&counter).unwrap();
-    std::fs::create_dir(&counter).unwrap();
-    assert!(service.engine().accept(env(), raw("x")).await.is_err());
+    let cfg = cfg_with(state.path(), "min_trails = 1", "", TWO_TRAILS_ONE_SINK);
+    let instant: crate::MailId = "2030-01-02_10-20-30.042Z".parse().unwrap();
+    let service = build_from_toml(&cfg, &fx.registry).await.unwrap();
+    fx.journal("trail-b").set_online(false);
+    service.engine().set_next_id(instant);
+    let first = service.engine().accept(env(), raw("first")).await.unwrap();
+    settle(&service).await;
+    drop(service);
+
+    fx.journal("trail-b").set_online(true);
+    fx.journal("trail-a").set_online(false);
+    let service = build_from_toml(&cfg, &fx.registry).await.unwrap();
+    service.engine().set_next_id(instant);
+    let second = service.engine().accept(env(), raw("second")).await.unwrap();
+    settle(&service).await;
+    assert_eq!(first.timestamp(), second.timestamp());
+    assert_ne!(first, second, "different content, different hash");
+
+    fx.journal("trail-a").set_online(true);
+    let report = service.reconcile_now().await;
+    assert_eq!(report.copied_between_trails, 2, "{report:?}");
+    let mut both = vec![first, second];
+    both.sort();
+    for trail in ["trail-a", "trail-b"] {
+        assert_eq!(fx.journal(trail).ids(), both);
+    }
 }
 
 #[tokio::test]
@@ -310,13 +328,8 @@ async fn id_conflict_is_retried_with_a_new_id() {
         .unwrap();
     let first = service.engine().accept(env(), raw("first")).await.unwrap();
     settle(&service).await;
-    // Simulate a lost counter: the next id would repeat `first`.
-    service.engine().set_last_id(first);
-    std::fs::write(state.path().join("counter"), format!("{}\n", first.seq())).unwrap();
-    let service = build_from_toml(&config(state.path(), "", TWO_TRAILS_ONE_SINK), &fx.registry)
-        .await
-        .unwrap();
-    service.engine().set_last_id(first);
+    // The next id would repeat `first`.
+    service.engine().set_next_id(first);
     let second = service.engine().accept(env(), raw("second")).await.unwrap();
     assert_ne!(second, first);
     let trail = fx.journal("trail-a");
@@ -325,20 +338,6 @@ async fn id_conflict_is_retried_with_a_new_id() {
         String::from_utf8_lossy(&stored).contains("first"),
         "not overwritten"
     );
-}
-
-#[tokio::test]
-async fn ids_never_go_back_in_time() {
-    // L4: a clock that steps back does not produce older ids.
-    let fx = Fixture::new();
-    let state = tempfile::tempdir().unwrap();
-    let service = build_from_toml(&config(state.path(), "", TWO_TRAILS_ONE_SINK), &fx.registry)
-        .await
-        .unwrap();
-    let future: crate::MailId = "2099-01-01_00-00-00_0000".parse().unwrap();
-    service.engine().set_last_id(future);
-    let id = service.engine().accept(env(), raw("x")).await.unwrap();
-    assert_eq!(id.time(), future.time());
 }
 
 fn cfg_with(state: &std::path::Path, acceptance: &str, reconcile: &str, targets: &str) -> String {
@@ -483,13 +482,12 @@ async fn stray_copy_after_id_conflict_is_removed() {
     let other = service.engine().accept(env(), raw("other")).await.unwrap();
     settle(&service).await;
     drop(service);
-    // Simulate a lost counter so that the next id repeats `other`.
-    std::fs::write(state.path().join("counter"), format!("{}\n", other.seq())).unwrap();
+    // The next id repeats `other`.
     b.set_online(true);
     b.append_delay_ms
         .store(1500, std::sync::atomic::Ordering::SeqCst);
     let service = build_from_toml(&cfg, &fx.registry).await.unwrap();
-    service.engine().set_last_id(other);
+    service.engine().set_next_id(other);
     let ours = service.engine().accept(env(), raw("ours")).await.unwrap();
     assert_ne!(ours, other);
     tokio::time::sleep(Duration::from_millis(3500)).await;
@@ -533,8 +531,8 @@ async fn tombstone_writes_are_serialized_and_complete() {
     let service = build_from_toml(&config(state.path(), "", TWO_TRAILS_ONE_SINK), &fx.registry)
         .await
         .unwrap();
-    for seq in 0..50u16 {
-        let id: crate::MailId = format!("2030-01-02_10-00-00_{seq:04}").parse().unwrap();
+    for ms in 0..50u16 {
+        let id: crate::MailId = format!("2030-01-02_10-00-00.{ms:03}Z").parse().unwrap();
         service.engine().mark_rejected(id);
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -578,9 +576,9 @@ async fn only_the_window_is_checked_unless_all_is_asked_for() {
     let service = build_from_toml(&config(state.path(), "", TWO_TRAILS_ONE_SINK), &fx.registry)
         .await
         .unwrap();
-    // Old mails of an earlier version: one without sequence number.
-    let old = put(&fx.journal("trail-a"), "2020-01-01_10-00-00_0001", "old");
-    let legacy = put(&fx.journal("trail-a"), "2020-01-01_10-00-01", "legacy");
+    // Old mails, outside the window.
+    let old = put(&fx.journal("trail-a"), "2020-01-01_10-00-00.001Z", "old");
+    let legacy = put(&fx.journal("trail-a"), "2020-01-01_10-00-01.000Z", "legacy");
     let report = service.reconcile_now().await;
     assert_eq!(report.mails, 2);
     assert_eq!(
@@ -610,7 +608,7 @@ async fn dry_run_lists_writes_and_changes_nothing() {
     let sink = fx.sink("scans");
     let delivered = service.engine().accept(env(), raw("a")).await.unwrap();
     settle(&service).await;
-    let old = put(&fx.journal("trail-a"), "2020-01-01_10-00-00_0001", "old");
+    let old = put(&fx.journal("trail-a"), "2020-01-01_10-00-00.001Z", "old");
     let all_dry = ReconcileOptions {
         window: None,
         dry_run: true,
@@ -677,7 +675,7 @@ async fn the_longest_trail_copy_is_the_source() {
         .await
         .unwrap();
     // The first trail holds an empty copy (an earlier failed write).
-    let id = put(&fx.journal("trail-b"), "2020-01-01_10-00-00_0001", "full");
+    let id = put(&fx.journal("trail-b"), "2020-01-01_10-00-00.001Z", "full");
     fx.journal("trail-a")
         .mails
         .lock()
@@ -698,4 +696,64 @@ async fn the_longest_trail_copy_is_the_source() {
         fx.journal("trail-b").raw(id),
         "delivered from the complete copy"
     );
+}
+
+#[tokio::test]
+async fn only_a_copy_matching_the_hash_is_delivered() {
+    let fx = Fixture::new();
+    let state = tempfile::tempdir().unwrap();
+    let service = build_from_toml(&config(state.path(), "", TWO_TRAILS_ONE_SINK), &fx.registry)
+        .await
+        .unwrap();
+    let good = raw("good");
+    let id: crate::MailId = format!(
+        "2020-01-01_10-00-00.001Z_{:08x}",
+        crate::mail::short_hash(&good)
+    )
+    .parse()
+    .unwrap();
+    // Trail A holds a cut-off copy, trail B the good one.
+    fx.journal("trail-a")
+        .mails
+        .lock()
+        .unwrap()
+        .insert(id, good[..40].to_vec());
+    fx.journal("trail-b")
+        .mails
+        .lock()
+        .unwrap()
+        .insert(id, good.clone());
+    let all = ReconcileOptions {
+        window: None,
+        dry_run: false,
+    };
+    let report = service.reconcile(all).await;
+    assert_eq!(
+        (report.delivered, report.damaged_trail_copies.len()),
+        (1, 1)
+    );
+    assert_eq!(fx.sink("scans").stored_raw.lock().unwrap()[&id], good);
+    assert_eq!(
+        fx.journal("trail-a").raw(id),
+        good,
+        "incomplete copy replaced"
+    );
+
+    // A copy that is not a beginning of the mail is never used nor touched.
+    let other = raw("other");
+    let id2: crate::MailId = format!(
+        "2020-01-01_10-00-00.002Z_{:08x}",
+        crate::mail::short_hash(&other)
+    )
+    .parse()
+    .unwrap();
+    fx.journal("trail-a")
+        .mails
+        .lock()
+        .unwrap()
+        .insert(id2, raw("forged"));
+    let report = service.reconcile(all).await;
+    assert_eq!(report.damaged_trail_copies.len(), 1);
+    assert!(!fx.sink("scans").ids().contains(&id2), "not delivered");
+    assert!(!fx.journal("trail-b").ids().contains(&id2), "not copied");
 }

@@ -633,7 +633,7 @@ dependencies = [
 
 [[package]]
 name = "mail2files"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "clap",
  "lettre",
@@ -651,7 +651,7 @@ dependencies = [
 
 [[package]]
 name = "mail2files-core"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "async-trait",
  "bytesize",
@@ -671,7 +671,7 @@ dependencies = [
 
 [[package]]
 name = "mail2files-target-path"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "async-trait",
  "jiff",
@@ -685,7 +685,7 @@ dependencies = [
 
 [[package]]
 name = "mail2files-target-trail"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "async-trait",
  "jiff",

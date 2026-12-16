@@ -67,7 +67,7 @@ pub struct ServerConfig {
     /// Client networks allowed to connect; empty means everybody.
     #[serde(default)]
     pub allowed_networks: Vec<Cidr>,
-    /// Directory for the sequence counter and other small state.
+    /// Directory for the lock and other small state (ids of rejected mails).
     #[serde(default = "default_state_dir")]
     pub state_dir: PathBuf,
     /// Idle timeout of an SMTP session, default `5m`.

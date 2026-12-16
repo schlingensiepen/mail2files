@@ -11,10 +11,10 @@
 //! they offer by registering factories before building the [`Service`].
 
 pub mod config;
-mod counter;
 pub mod durations;
 mod engine;
 pub mod fsutil;
+mod ids;
 pub mod layout;
 pub mod mail;
 pub mod net;
@@ -39,6 +39,6 @@ pub use reconcile::{PlannedWrite, ReconcileOptions, ReconcileReport};
 pub use record::MailRecord;
 pub use service::{BoundService, Service};
 pub use target::{
-    Journal, Registry, Target, TargetError, TargetFactory, TargetInstance, parse_params,
+    Journal, Missing, Registry, Target, TargetError, TargetFactory, TargetInstance, parse_params,
 };
 pub use toml;

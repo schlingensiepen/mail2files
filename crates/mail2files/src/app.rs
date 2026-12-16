@@ -122,9 +122,12 @@ fn print_report(report: &ReconcileReport, dry_run: bool) {
     for w in &report.writes {
         println!("{verb}\t{}\t{}\t{}", w.target, w.mail, w.item);
     }
+    for w in &report.unmappable {
+        println!("cannot map\t{}\t{}\t{}", w.target, w.mail, w.item);
+    }
     println!(
         "{}mails in trails {}, checked {}, complete {}, {} {} (into targets {}, trail copies {}), \
-         unparsable {}, failed {}{}",
+         not mappable {}, damaged trail copies {}, unparsable {}, failed {}{}",
         if dry_run { "dry run: " } else { "" },
         report.mails,
         report.checked,
@@ -133,6 +136,8 @@ fn print_report(report: &ReconcileReport, dry_run: bool) {
         report.writes.len(),
         report.delivered,
         report.copied_between_trails,
+        report.unmappable.len(),
+        report.damaged_trail_copies.len(),
         report.unparsable,
         report.failed_mails,
         if report.failed_targets.is_empty() {

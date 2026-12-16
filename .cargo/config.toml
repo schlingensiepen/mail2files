@@ -1,0 +1,3 @@
+# Tests render local times; pin the zone so they are reproducible.
+[env]
+TZ = { value = "UTC", force = true }

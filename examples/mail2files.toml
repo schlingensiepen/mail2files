@@ -39,7 +39,7 @@ path = "/mnt/share/mail2files-trail"
 name   = "scans"
 type   = "path"
 path   = "/mnt/share/scans"
-layout = "archive-{year}/[{date}] [{time}] [{seq}] {filename}"
+layout = "archive-{year}/[{date}] [{time}.{ms}] [{hash}] {filename}"
 
 [[target]]
 name     = "inbox"
