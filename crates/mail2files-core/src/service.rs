@@ -116,7 +116,12 @@ impl Service {
             })
             .collect();
 
-        let mut ids = IdAllocator::new(jiff::tz::TimeZone::system());
+        if let Some(zone) = &config.server.time_zone {
+            let tz = jiff::tz::TimeZone::get(zone)
+                .map_err(|e| ConfigError::Invalid(format!("server.time_zone {zone:?}: {e}")))?;
+            crate::mail::set_local_zone(tz).map_err(ConfigError::Invalid)?;
+        }
+        let mut ids = IdAllocator::new(crate::mail::local_zone());
         ids.seed(ids_in_trails(&journals).await, Timestamp::now());
         if Timestamp::now() < "2024-01-01T00:00:00Z".parse::<Timestamp>().expect("valid") {
             warn!("the system clock looks wrong; ids and file names depend on it");

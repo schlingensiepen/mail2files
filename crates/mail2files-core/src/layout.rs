@@ -135,6 +135,14 @@ impl Layout {
                 self.source
             ));
         }
+        // Attachments of one mail differ in their full names only; `a.pdf`
+        // and `a.png` must not meet under one name.
+        if last.contains(&Token::Stem) && !last.contains(&Token::Ext) {
+            return Err(format!(
+                "layout {:?}: {{stem}} needs {{ext}} in the file name",
+                self.source
+            ));
+        }
         Ok(())
     }
 
@@ -282,6 +290,7 @@ mod tests {
             "{id} {filename",
             "{id} {filename} {filename}",
             "a//{id} {filename}",
+            "{id} {stem}",
         ] {
             assert!(Layout::parse(bad).is_err(), "{bad} should be rejected");
         }

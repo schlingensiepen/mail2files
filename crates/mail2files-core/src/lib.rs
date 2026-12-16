@@ -39,6 +39,6 @@ pub use reconcile::{PlannedWrite, ReconcileOptions, ReconcileReport};
 pub use record::MailRecord;
 pub use service::{BoundService, Service};
 pub use target::{
-    Journal, Missing, Registry, Target, TargetError, TargetFactory, TargetInstance, parse_params,
+    Journal, Registry, Target, TargetError, TargetFactory, TargetInstance, parse_params,
 };
 pub use toml;

@@ -13,7 +13,7 @@ use async_trait::async_trait;
 
 use crate::{
     mail::{Mail, MailId},
-    target::{Journal, Missing, Registry, Target, TargetError, TargetFactory, TargetInstance},
+    target::{Journal, Registry, Target, TargetError, TargetFactory, TargetInstance},
 };
 
 fn offline() -> TargetError {
@@ -161,7 +161,7 @@ impl Target for MemSink {
         self.partial.lock().unwrap().remove(&mail.id());
         Ok(())
     }
-    async fn missing(&self, mail: &Mail) -> Result<Option<Missing>, TargetError> {
+    async fn missing(&self, mail: &Mail) -> Result<Option<Vec<String>>, TargetError> {
         self.check()?;
         let delay = self.missing_delay_ms.load(Ordering::SeqCst);
         if delay > 0 {
@@ -174,12 +174,9 @@ impl Target for MemSink {
         let present = self.present.lock().unwrap().contains(&id);
         let partial = self.partial.lock().unwrap().contains(&id);
         Ok(Some(if present && !partial {
-            Missing::default()
+            vec![]
         } else {
-            Missing {
-                writes: vec![format!("{id}")],
-                unmappable: Vec::new(),
-            }
+            vec![format!("{id}")]
         }))
     }
 }
