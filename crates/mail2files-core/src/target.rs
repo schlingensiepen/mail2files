@@ -40,10 +40,29 @@ pub enum TargetError {
 /// There is no stored delivery state: the target itself is the state. The
 /// reconcile worker asks [`Target::missing`] which files of a mail the
 /// target lacks and calls [`Target::store`] for those mails. Both must
-/// recognise files that were stored earlier, also under another sequence
-/// number (older versions numbered attachments differently), and `store`
-/// must never overwrite or delete an existing file. A store that fails
+/// recognise files that were stored earlier, and `store` must never delete
+/// an existing file and overwrite one only if it is an incomplete copy of
+/// the same content. A store that fails
 /// half-way must return an error; it is retried later.
+/// What a target lacks of one mail, as human-readable items (for example
+/// relative paths).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Missing {
+    /// What [`Target::store`] writes.
+    pub writes: Vec<String>,
+    /// What the target lacks but cannot name, so `store` leaves it out (for
+    /// example a file of a mail of the oldest version whose name is not
+    /// derivable).
+    pub unmappable: Vec<String>,
+}
+
+impl Missing {
+    /// Nothing to write and nothing unmappable.
+    pub fn is_empty(&self) -> bool {
+        self.writes.is_empty() && self.unmappable.is_empty()
+    }
+}
+
 #[async_trait]
 pub trait Target: Send + Sync + 'static {
     /// Checks that the target is reachable and usable.
@@ -53,11 +72,10 @@ pub trait Target: Send + Sync + 'static {
     /// target does not hold yet.
     async fn store(&self, mail: &Mail) -> Result<(), TargetError>;
 
-    /// What [`Target::store`] would write for this mail, as human-readable
-    /// items (for example relative paths); empty if the mail is complete.
-    /// `None` if the target cannot tell: the reconcile worker then calls
-    /// `store`, which must be idempotent.
-    async fn missing(&self, _mail: &Mail) -> Result<Option<Vec<String>>, TargetError> {
+    /// What the target lacks of this mail (see [`Missing`]); empty if the
+    /// mail is complete. `None` if the target cannot tell: the reconcile
+    /// worker then calls `store`, which must be idempotent.
+    async fn missing(&self, _mail: &Mail) -> Result<Option<Missing>, TargetError> {
         Ok(None)
     }
 
@@ -84,8 +102,8 @@ pub trait Journal: Send + Sync + 'static {
     /// acceptance with a new id.
     async fn append(&self, mail: &Mail) -> Result<(), TargetError>;
 
-    /// Ids of all mails in the trail (including legacy ids without
-    /// sequence number).
+    /// Ids of all mails in the trail (including ids of the oldest
+    /// version).
     async fn list(&self) -> Result<BTreeSet<MailId>, TargetError>;
 
     /// Reads the raw message.

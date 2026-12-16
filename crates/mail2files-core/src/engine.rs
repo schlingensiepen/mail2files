@@ -20,8 +20,8 @@ use tokio::{
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    counter::SeqCounter,
     fsutil::write_atomic,
+    ids::IdAllocator,
     mail::{Envelope, Mail, MailId},
     target::{Journal, Target, TargetError},
 };
@@ -125,10 +125,9 @@ enum TrailWrite {
 pub struct Engine {
     pub(crate) journals: Vec<Arc<Slot<dyn Journal>>>,
     pub(crate) sinks: Vec<Arc<SinkSlot>>,
-    counter: Arc<SeqCounter>,
+    ids: Mutex<IdAllocator>,
     min_trails: usize,
     op_timeout: Duration,
-    last_id: Mutex<Option<MailId>>,
     rejected: Arc<Mutex<BTreeMap<MailId, Timestamp>>>,
     rejected_path: PathBuf,
     rejected_writer: Arc<Mutex<()>>,
@@ -144,23 +143,26 @@ impl Engine {
     pub(crate) fn new(
         journals: Vec<Arc<Slot<dyn Journal>>>,
         sinks: Vec<Arc<SinkSlot>>,
-        counter: SeqCounter,
+        ids: IdAllocator,
         min_trails: usize,
         op_timeout: Duration,
         state_dir: PathBuf,
     ) -> Self {
         let rejected_path = state_dir.join("rejected.json");
-        let rejected = std::fs::read(&rejected_path)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<BTreeMap<MailId, Timestamp>>(&b).ok())
-            .unwrap_or_default();
+        let rejected = match std::fs::read(&rejected_path) {
+            Ok(bytes) => serde_json::from_slice::<BTreeMap<MailId, Timestamp>>(&bytes)
+                .unwrap_or_else(|e| {
+                    warn!(path = %rejected_path.display(), error = %e, "cannot read the ids of rejected mails; starting empty");
+                    BTreeMap::new()
+                }),
+            Err(_) => BTreeMap::new(),
+        };
         Engine {
             journals,
             sinks,
-            counter: Arc::new(counter),
+            ids: Mutex::new(ids),
             min_trails,
             op_timeout,
-            last_id: Mutex::new(None),
             rejected: Arc::new(Mutex::new(rejected)),
             rejected_path,
             rejected_writer: Arc::new(Mutex::new(())),
@@ -177,31 +179,12 @@ impl Engine {
         self.wake.notify_one();
     }
 
-    /// Allocates a new id. The counter file is written on a blocking thread
-    /// under the operation timeout. Ids never go back in time, even if the
-    /// clock does.
-    pub(crate) async fn allocate_id(&self) -> Result<MailId, AcceptError> {
-        let counter = self.counter.clone();
-        let seq = tokio::time::timeout(
-            self.op_timeout,
-            tokio::task::spawn_blocking(move || counter.next()),
-        )
-        .await
-        .map_err(|_| AcceptError("sequence counter timed out".into()))?
-        .map_err(|e| AcceptError(format!("sequence counter failed: {e}")))?
-        .map_err(|e| AcceptError(format!("cannot persist sequence counter: {e}")))?;
-        let now = jiff::ZonedDateTime::now().datetime();
-        let mut last = self.last_id.lock().unwrap_or_else(|e| e.into_inner());
-        let time = match *last {
-            Some(prev) if now < prev.time() => {
-                warn!(previous = %prev, "clock moved backwards; keeping ids monotonic");
-                prev.time()
-            }
-            _ => now,
-        };
-        let id = MailId::new(time, seq).map_err(AcceptError)?;
-        *last = Some(id);
-        Ok(id)
+    /// Allocates a new id: the current instant in milliseconds, stepped
+    /// forward if needed (see [`IdAllocator`]). The content hash is added
+    /// by [`Mail::new`].
+    pub(crate) fn allocate_id(&self) -> MailId {
+        let mut ids = self.ids.lock().unwrap_or_else(|e| e.into_inner());
+        ids.next(Timestamp::now())
     }
 
     pub(crate) fn is_rejected(&self, id: &MailId) -> bool {
@@ -292,7 +275,7 @@ impl Engine {
         envelope: Envelope,
         raw: Vec<u8>,
     ) -> Result<MailId, AcceptError> {
-        let id = self.allocate_id().await?;
+        let id = self.allocate_id();
         let received = Timestamp::now();
         let mut mail = tokio::task::spawn_blocking(move || Mail::new(id, received, envelope, raw))
             .await
@@ -304,7 +287,11 @@ impl Engine {
             match self.write_trails(mail.clone()).await {
                 TrailWrite::Stored => break,
                 TrailWrite::Conflict if attempt < MAX_ID_ATTEMPTS => {
-                    let new_id = self.allocate_id().await?;
+                    let new_id = self.allocate_id();
+                    let new_id = match mail.id().hash() {
+                        Some(hash) => new_id.with_hash(hash),
+                        None => new_id,
+                    };
                     warn!(old = %mail.id(), new = %new_id, "id already used by another mail, retrying");
                     mail = Arc::new(mail.with_id(new_id));
                     attempt += 1;
@@ -562,14 +549,9 @@ impl Engine {
         back
     }
 
-    /// The sequence number the next mail gets.
+    /// Makes the next allocated id `id` (to provoke an id conflict).
     #[cfg(test)]
-    pub fn next_seq(&self) -> u16 {
-        self.counter.peek()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_last_id(&self, id: MailId) {
-        *self.last_id.lock().unwrap() = Some(id);
+    pub(crate) fn set_next_id(&self, id: MailId) {
+        self.ids.lock().unwrap().forced = Some(id);
     }
 }

@@ -8,9 +8,9 @@ use tracing::{info, warn};
 
 use crate::{
     config::{Config, ConfigError},
-    counter::SeqCounter,
     engine::{Engine, SinkSlot, Slot},
-    mail::SEQ_MODULO,
+    ids::IdAllocator,
+    mail::MailId,
     reconcile::{ReconcileOptions, ReconcileReport, run_prober, run_worker},
     smtp::{SmtpSettings, serve},
     target::{Journal, Registry, Target, TargetInstance},
@@ -83,7 +83,7 @@ impl Service {
     }
 
     /// Builds the service: creates the targets, opens the state directory
-    /// and the sequence counter.
+    /// and seeds the id allocator from the trails.
     pub async fn build(config: Config, registry: &Registry) -> Result<Self, ConfigError> {
         let built = build_targets(&config, registry)?;
         let rc = &config.reconcile;
@@ -116,24 +116,15 @@ impl Service {
             })
             .collect();
 
-        let counter_path = state_dir.join("counter");
-        let seed = if counter_path.exists() {
-            0
-        } else {
-            seed_from_trails(&journals).await
-        };
-        let counter =
-            SeqCounter::open(&counter_path, || seed).map_err(|source| ConfigError::Io {
-                path: counter_path.clone(),
-                source,
-            })?;
+        let mut ids = IdAllocator::new(jiff::tz::TimeZone::system());
+        ids.seed(ids_in_trails(&journals).await, Timestamp::now());
         if Timestamp::now() < "2024-01-01T00:00:00Z".parse::<Timestamp>().expect("valid") {
             warn!("the system clock looks wrong; ids and file names depend on it");
         }
         let engine = Arc::new(Engine::new(
             journals,
             sinks,
-            counter,
+            ids,
             config.acceptance.min_trails,
             rc.op_timeout,
             state_dir.clone(),
@@ -204,33 +195,20 @@ impl Service {
     }
 }
 
-/// Starting value when the counter file is missing: one after the highest
-/// sequence number of the newest mail in the trails. If a trail cannot be
-/// read, a time-derived value is used instead of a fixed one (id conflicts
-/// are detected on writing and retried).
-async fn seed_from_trails(journals: &[Arc<Slot<dyn Journal>>]) -> u16 {
-    let mut newest = None;
-    let mut unreadable = Vec::new();
+/// The ids in all readable trails, to seed the id allocator. A trail that
+/// cannot be read is skipped: an id it holds is still never reused, because
+/// trail files are never replaced (the mail is retried under a new id).
+async fn ids_in_trails(journals: &[Arc<Slot<dyn Journal>>]) -> Vec<MailId> {
+    let mut all = Vec::new();
     for journal in journals {
         match journal.call(|j| async move { j.list().await }).await {
-            Ok(ids) => newest = newest.max(ids.last().copied()),
-            Err(e) => unreadable.push(format!("{}: {e}", journal.name)),
+            Ok(ids) => all.extend(ids),
+            Err(e) => {
+                warn!(trail = %journal.name, error = %e, "cannot list trail to seed mail ids")
+            }
         }
     }
-    if unreadable.is_empty() {
-        return newest.map_or(0, |id| (id.seq() + 1) % SEQ_MODULO);
-    }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
-    let seed = ((nanos / 1000) % u32::from(SEQ_MODULO)) as u16;
-    warn!(
-        unreadable = ?unreadable,
-        seed,
-        "sequence counter missing and not every trail readable; using a time-derived start"
-    );
-    seed
+    all
 }
 
 /// A service with a bound listener, ready to run.

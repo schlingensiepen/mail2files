@@ -18,7 +18,7 @@ use tracing::{debug, error, info, warn};
 use crate::{
     config::ReconcileConfig,
     engine::Engine,
-    mail::{Mail, MailId},
+    mail::{Mail, MailId, short_hash},
     target::TargetError,
 };
 
@@ -69,10 +69,16 @@ pub struct ReconcileReport {
     pub failed_mails: usize,
     /// Copies of not accepted mails removed from trails.
     pub discarded: usize,
+    /// Trail copies that do not match the content hash in their name
+    /// (replaced if incomplete, otherwise left as they are and not used).
+    pub damaged_trail_copies: BTreeSet<(MailId, String)>,
     /// Targets that failed during the pass.
     pub failed_targets: Vec<String>,
     /// The writes of this pass (in a dry run: the writes it would do).
     pub writes: Vec<PlannedWrite>,
+    /// What targets lack but cannot name, so nothing is written (files of
+    /// mails of the oldest version that no target holds under a known name).
+    pub unmappable: Vec<PlannedWrite>,
 }
 
 struct SinkState {
@@ -81,38 +87,100 @@ struct SinkState {
 }
 
 impl Engine {
-    /// Reads a mail from the first trail that can deliver it.
-    async fn load_mail(&self, id: MailId, holders: &[usize]) -> Option<Arc<Mail>> {
-        // Every holder is read and the longest copy wins, so that an empty
-        // or cut-off copy in one trail never becomes the source.
-        let mut best: Option<Vec<u8>> = None;
+    /// Reads a mail from the trails that hold it. A copy must match the
+    /// content hash of its name; a damaged copy (empty, cut off, changed)
+    /// is never used. An incomplete one (a strict beginning of the good
+    /// copy) is replaced, others are reported and left as they are. Ids of
+    /// the oldest version carry no hash: the longest copy is used.
+    async fn load_mail(
+        &self,
+        id: MailId,
+        holders: &[usize],
+        dry: bool,
+        report: &mut ReconcileReport,
+    ) -> Option<Arc<Mail>> {
+        let mut copies: Vec<(usize, Vec<u8>)> = Vec::new();
         for &index in holders {
             let journal = &self.journals[index];
             match journal
                 .call(move |j| async move { j.read_raw(id).await })
                 .await
             {
-                Ok(raw) => {
-                    if best.as_ref().is_none_or(|b| raw.len() > b.len()) {
-                        best = Some(raw);
-                    }
-                }
+                Ok(raw) => copies.push((index, raw)),
                 Err(e) => {
                     warn!(mail = %id, trail = %journal.name, error = %e, "cannot read mail from trail")
                 }
             }
         }
-        let Some(raw) = best else {
-            error!(mail = %id, "mail could not be read from any trail");
-            return None;
-        };
-        match tokio::task::spawn_blocking(move || Mail::from_trail(id, raw)).await {
-            Ok(mail) => Some(Arc::new(mail)),
+        let checked = tokio::task::spawn_blocking(move || {
+            let mut good: Option<Vec<u8>> = None;
+            let mut bad: Vec<(usize, Vec<u8>)> = Vec::new();
+            for (index, raw) in copies {
+                match id.hash() {
+                    Some(hash) if short_hash(&raw) == hash => {
+                        good.get_or_insert(raw);
+                    }
+                    Some(_) => bad.push((index, raw)),
+                    None => {
+                        if good.as_ref().is_none_or(|g| raw.len() > g.len()) {
+                            good = Some(raw);
+                        }
+                    }
+                }
+            }
+            let mail = good.map(|raw| Mail::from_trail(id, raw));
+            let bad: Vec<(usize, bool)> = bad
+                .into_iter()
+                .map(|(index, raw)| {
+                    let incomplete = mail
+                        .as_ref()
+                        .is_some_and(|m| raw.len() < m.raw().len() && m.raw().starts_with(&raw));
+                    (index, incomplete)
+                })
+                .collect();
+            (mail, bad)
+        })
+        .await;
+        let (mail, bad) = match checked {
+            Ok(result) => result,
             Err(e) => {
                 error!(mail = %id, error = %e, "cannot prepare mail from trail");
-                None
+                return None;
+            }
+        };
+        let mail = mail.map(Arc::new);
+        for (index, incomplete) in bad {
+            let journal = &self.journals[index];
+            report
+                .damaged_trail_copies
+                .insert((id, journal.name.clone()));
+            match (&mail, incomplete && !dry) {
+                (Some(good), true) => {
+                    let copy = good.clone();
+                    match journal
+                        .call(move |j| async move { j.append(&copy).await })
+                        .await
+                    {
+                        Ok(()) => {
+                            info!(mail = %id, trail = %journal.name, "replaced an incomplete trail copy")
+                        }
+                        Err(e) => {
+                            warn!(mail = %id, trail = %journal.name, error = %e, "cannot replace an incomplete trail copy")
+                        }
+                    }
+                }
+                _ => error!(
+                    mail = %id,
+                    trail = %journal.name,
+                    incomplete,
+                    "trail copy does not match the hash in its name; not used"
+                ),
             }
         }
+        if mail.is_none() {
+            error!(mail = %id, "no trail holds a good copy of this mail");
+        }
+        mail
     }
 
     /// Runs one complete reconcile pass with the given options.
@@ -217,7 +285,7 @@ impl Engine {
                 }
                 continue;
             }
-            let Some(mail) = self.load_mail(*id, &holders[id]).await else {
+            let Some(mail) = self.load_mail(*id, &holders[id], dry, &mut report).await else {
                 continue;
             };
             for index in missing {
@@ -289,7 +357,7 @@ impl Engine {
             .rev()
             .copied()
             .filter(|id| holders.contains_key(id))
-            .filter(|id| oldest.is_none_or(|start| id.time() >= start))
+            .filter(|id| oldest.is_none_or(|start| id.timestamp() >= start))
             .collect();
         report.checked = in_window.len();
 
@@ -297,7 +365,7 @@ impl Engine {
             if sinks.iter().all(|(_, s)| !s.usable) {
                 break;
             }
-            let Some(mail) = self.load_mail(id, &holders[&id]).await else {
+            let Some(mail) = self.load_mail(id, &holders[&id], dry, &mut report).await else {
                 report.failed_mails += 1;
                 continue;
             };
@@ -317,12 +385,25 @@ impl Engine {
                     .call(move |t| async move { t.missing(&probe_mail).await })
                     .await;
                 let items = match missing {
-                    Ok(Some(items)) if items.is_empty() => {
-                        report.complete += 1;
-                        state.consecutive_failures = 0;
-                        continue;
+                    Ok(Some(missing)) => {
+                        let mapped_all = missing.unmappable.is_empty();
+                        for item in missing.unmappable {
+                            warn!(mail = %id, target = %sink.slot.name, item, "cannot map to a file name; not written");
+                            report.unmappable.push(PlannedWrite {
+                                target: sink.slot.name.clone(),
+                                mail: id,
+                                item,
+                            });
+                        }
+                        if missing.writes.is_empty() {
+                            if mapped_all {
+                                report.complete += 1;
+                            }
+                            state.consecutive_failures = 0;
+                            continue;
+                        }
+                        missing.writes
                     }
-                    Ok(Some(items)) => items,
                     Ok(None) => vec!["(target cannot tell; store again)".to_string()],
                     Err(e) => {
                         warn!(mail = %id, target = %sink.slot.name, error = %e, "cannot check target");
@@ -368,11 +449,10 @@ fn fail(state: &mut SinkState, name: &str, report: &mut ReconcileReport) {
     }
 }
 
-/// Local time `window` ago (ids carry local time).
-fn window_start(window: Duration) -> Option<jiff::civil::DateTime> {
+/// The instant `window` ago.
+fn window_start(window: Duration) -> Option<jiff::Timestamp> {
     let span = jiff::SignedDuration::try_from(window).ok()?;
-    let now = jiff::ZonedDateTime::now();
-    now.checked_sub(span).ok().map(|z| z.datetime())
+    jiff::Timestamp::now().checked_sub(span).ok()
 }
 
 /// Background loop: runs a pass on request, at the interval and at start.

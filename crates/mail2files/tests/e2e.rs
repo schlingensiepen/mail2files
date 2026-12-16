@@ -160,11 +160,12 @@ async fn delivers_mail_to_trails_and_directory() {
 
     wait_for(|| !files(&d.scans).is_empty()).await;
     let year = &id[..4];
+    // Tests run with TZ=UTC, so local time equals the UTC id.
     let pdf = d.scans.join(year).join(format!(
         "[{}] [{}] [{}] scan_0001.pdf",
         &id[..10],
-        &id[11..19],
-        &id[20..]
+        &id[11..23],
+        &id[25..]
     ));
     wait_for(|| pdf.exists()).await;
     assert_eq!(fs::read(&pdf).unwrap(), b"%PDF-1.7 test");
@@ -173,8 +174,8 @@ async fn delivers_mail_to_trails_and_directory() {
         let eml = trail.join(format!(
             "[{}] [{}] [{}] scan.eml",
             &id[..10],
-            &id[11..19],
-            &id[20..]
+            &id[11..24],
+            &id[25..]
         ));
         // 250 is sent once min_trails have the mail; the other trail may
         // still be writing.
@@ -203,7 +204,7 @@ async fn rejects_oversized_mail() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn refills_directory_after_outage_and_keeps_counter() {
+async fn refills_directory_after_outage_and_ids_keep_increasing() {
     let d = dirs();
     let text = config_text(&d, "1 MiB");
     let (addr, stop, handle) = start(&text).await;
@@ -231,16 +232,16 @@ async fn refills_directory_after_outage_and_keeps_counter() {
         r.message()
             .collect::<Vec<_>>()
             .join(" ")
-            .rsplit('_')
+            .rsplit(' ')
             .next()
             .unwrap()
             .to_string()
     };
-    let (a, b): (u16, u16) = (
+    let (a, b): (mail2files::core::MailId, mail2files::core::MailId) = (
         id_of(&first).parse().unwrap(),
         id_of(&second).parse().unwrap(),
     );
-    assert_eq!(b, a + 1, "sequence continues after restart");
+    assert!(b > a, "ids keep increasing after a restart");
     let _ = stop.send(());
     handle.await.unwrap();
 }
@@ -316,53 +317,29 @@ fn cli_check_config_and_reconcile() {
         ExitCode::from(2)
     );
 
-    // An old trail file without sequence number, whose attachment the old
-    // version stored with its own number in the scans folder.
+    // Files of an older version, in the trail and in the scans folder: the
+    // service ignores them and never touches them.
     let raw = scan_mail(b"%PDF old").formatted();
-    fs::write(d.trail_a.join("[2025-05-06] [08-09-10] scan.eml"), &raw).unwrap();
+    let old_mail = d.trail_a.join("[2025-05-06] [08-09-10] scan.eml");
+    fs::write(&old_mail, &raw).unwrap();
     fs::create_dir_all(d.scans.join("2025")).unwrap();
     let old_file = d
         .scans
         .join("2025/[2025-05-06] [08-09-10] [0017] scan_0001.pdf");
-    fs::write(&old_file, b"%PDF old").unwrap();
+    fs::write(&old_file, b"").unwrap();
     fs::write(
         d.trail_a.join("1760615412.M694844P356Q9.cronicle"),
         b"ignored",
     )
     .unwrap();
-    // Dry run over everything: only the trail copy, nothing for the scans.
-    assert_eq!(
-        cli(&["--config", c, "reconcile", "--dry-run", "--all"]),
-        ExitCode::SUCCESS
-    );
-    assert_eq!(files(&d.trail_b).len(), 0, "dry run writes nothing");
-    assert_eq!(
-        cli(&["--config", c, "reconcile", "--all"]),
-        ExitCode::SUCCESS
-    );
-    assert!(d.trail_b.join("[2025-05-06] [08-09-10] scan.eml").exists());
-    assert_eq!(
-        files(&d.scans),
-        vec![old_file],
-        "recognised, not duplicated"
-    );
-    // The default window (7 days) does not reach back to 2025.
-    fs::remove_file(
-        d.scans
-            .join("2025/[2025-05-06] [08-09-10] [0017] scan_0001.pdf"),
-    )
-    .unwrap();
-    assert_eq!(cli(&["--config", c, "reconcile"]), ExitCode::SUCCESS);
-    assert!(files(&d.scans).is_empty(), "outside the window");
-    assert_eq!(
-        cli(&["--config", c, "reconcile", "--window", "all"]),
-        ExitCode::SUCCESS
-    );
-    assert_eq!(
-        files(&d.scans),
-        vec![
-            d.scans
-                .join("2025/[2025-05-06] [08-09-10] [0000] scan_0001.pdf")
-        ]
-    );
+    for args in [
+        &["--config", c, "reconcile", "--dry-run", "--all"][..],
+        &["--config", c, "reconcile", "--all"][..],
+    ] {
+        assert_eq!(cli(args), ExitCode::SUCCESS);
+    }
+    assert!(files(&d.trail_b).is_empty(), "nothing copied");
+    assert_eq!(files(&d.scans), vec![old_file.clone()]);
+    assert_eq!(fs::read(&old_file).unwrap(), b"", "never touched");
+    assert_eq!(fs::read(&old_mail).unwrap(), raw);
 }

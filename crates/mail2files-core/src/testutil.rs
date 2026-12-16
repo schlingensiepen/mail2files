@@ -13,7 +13,7 @@ use async_trait::async_trait;
 
 use crate::{
     mail::{Mail, MailId},
-    target::{Journal, Registry, Target, TargetError, TargetFactory, TargetInstance},
+    target::{Journal, Missing, Registry, Target, TargetError, TargetFactory, TargetInstance},
 };
 
 fn offline() -> TargetError {
@@ -62,6 +62,11 @@ impl Journal for MemJournal {
         }
         let mut mails = self.mails.lock().unwrap();
         match mails.get(&mail.id()) {
+            // An incomplete copy is replaced, as by the trail target.
+            Some(raw) if raw.len() < mail.raw().len() && mail.raw().starts_with(raw) => {
+                mails.insert(mail.id(), mail.raw().to_vec());
+                Ok(())
+            }
             Some(raw) if raw.as_slice() != mail.raw() => {
                 Err(TargetError::Conflict("different mail".into()))
             }
@@ -156,7 +161,7 @@ impl Target for MemSink {
         self.partial.lock().unwrap().remove(&mail.id());
         Ok(())
     }
-    async fn missing(&self, mail: &Mail) -> Result<Option<Vec<String>>, TargetError> {
+    async fn missing(&self, mail: &Mail) -> Result<Option<Missing>, TargetError> {
         self.check()?;
         let delay = self.missing_delay_ms.load(Ordering::SeqCst);
         if delay > 0 {
@@ -169,9 +174,12 @@ impl Target for MemSink {
         let present = self.present.lock().unwrap().contains(&id);
         let partial = self.partial.lock().unwrap().contains(&id);
         Ok(Some(if present && !partial {
-            vec![]
+            Missing::default()
         } else {
-            vec![format!("{id}")]
+            Missing {
+                writes: vec![format!("{id}")],
+                unmappable: Vec::new(),
+            }
         }))
     }
 }

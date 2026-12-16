@@ -1,10 +1,13 @@
 //! Target type `trail`: the journal of mail2files.
 //!
-//! A trail is a plain, flat directory of raw mails, one file per mail:
-//! `[YYYY-MM-DD] [HH-MM-SS] [NNNN] scan.eml`. Files of older versions
-//! without sequence number (`[YYYY-MM-DD] [HH-MM-SS] scan.eml`) are read as
-//! well. There is nothing else in a trail: no index, no metadata files.
-//! Other files in the directory are ignored. The root directory must exist;
+//! A trail is a plain, flat directory of raw mails, one file per mail,
+//! named after the instant of acceptance in UTC with milliseconds and the
+//! first 8 hex digits of the SHA-256 of the mail:
+//! `[YYYY-MM-DD] [HH-MM-SS.mmmZ] [hhhhhhhh] scan.eml`. The mail is stored
+//! exactly as received; the hash lets every copy be checked. There is
+//! nothing else in a trail: no index, no metadata files. Every other file
+//! in the directory (for example the trail of an older version) is ignored
+//! and left as it is. The root directory must exist;
 //! it is never created, so an unmounted network share is detected instead
 //! of silently written into the mount point.
 //!
@@ -26,6 +29,7 @@ use std::{
 use mail2files_core::{
     Journal, Mail, MailId, Registry, TargetError, TargetFactory, TargetInstance, async_trait,
     fsutil::{is_temporary, remove_stale_temporaries, require_dir, write_atomic, write_new},
+    mail::parse_hash,
     parse_params, toml,
 };
 use serde::Deserialize;
@@ -79,28 +83,20 @@ impl TargetFactory for TrailFactory {
 
 /// The trail file name of a mail.
 pub fn file_name(id: &MailId) -> String {
-    if id.has_seq() {
-        format!(
-            "[{}] [{}] [{}]{SUFFIX}",
-            id.date(),
-            id.clock(),
-            id.seq_text()
-        )
-    } else {
-        format!("[{}] [{}]{SUFFIX}", id.date(), id.clock())
-    }
+    let (date, time) = id.utc_texts();
+    format!("[{date}] [{time}Z] [{}]{SUFFIX}", id.hash_text())
 }
 
-/// Parses a trail file name (with or without sequence number).
+/// Parses a trail file name; `None` for any other file.
 pub fn parse_file_name(name: &str) -> Option<MailId> {
-    let rest = name.strip_suffix(SUFFIX)?.strip_prefix('[')?;
-    let (date, rest) = rest.split_once("] [")?;
-    let (time, rest) = rest.split_once(']')?;
-    let seq = match rest {
-        "" => None,
-        r => Some(r.strip_prefix(" [")?.strip_suffix(']')?),
+    let inner = name
+        .strip_suffix(SUFFIX)?
+        .strip_prefix('[')?
+        .strip_suffix(']')?;
+    let [date, time, hash] = inner.split("] [").collect::<Vec<_>>()[..] else {
+        return None;
     };
-    let id = MailId::from_texts(date, time, seq)?;
+    let id = MailId::from_utc_texts(date, time.strip_suffix('Z')?)?.with_hash(parse_hash(hash)?);
     // Only the canonical spelling counts, so that names map one to one.
     (file_name(&id) == name).then_some(id)
 }
@@ -258,21 +254,24 @@ mod tests {
 
     #[test]
     fn names_round_trip() {
-        let id: MailId = "2026-12-14_08-15-05_0095".parse().unwrap();
-        assert_eq!(file_name(&id), "[2026-12-14] [08-15-05] [0095] scan.eml");
-        assert_eq!(parse_file_name(&file_name(&id)), Some(id));
-        let legacy: MailId = "2026-12-14_08-15-05".parse().unwrap();
-        assert_eq!(file_name(&legacy), "[2026-12-14] [08-15-05] scan.eml");
+        let id: MailId = "2026-12-14_08-15-05.095Z_0badcafe".parse().unwrap();
         assert_eq!(
-            parse_file_name("[2026-12-14] [08-15-05] scan.eml"),
-            Some(legacy)
+            file_name(&id),
+            "[2026-12-14] [08-15-05.095Z] [0badcafe] scan.eml"
         );
+        assert_eq!(parse_file_name(&file_name(&id)), Some(id));
         for other in [
+            "[2026-12-14] [08-15-05] scan.eml",
+            "[2026-12-14] [08-15-05] [0095] scan.eml",
+            "[2026-12-14] [08-15-05.095Z] scan.eml",
             "1760615412.M694844P356Q9.cronicle",
             "[2026-12-14] [08-15-05] [95] scan.eml",
+            "[2026-12-14] [08-15-05.095Z] [0BADCAFE] scan.eml",
+            "[2026-12-14] [08-15-05.095Z] [0badcaf] scan.eml",
+            "[2026-12-14] [08-15-05] [0badcafe] scan.eml",
             "[2026-12-14] [08-15-05] other.eml",
             "[2026-12-14] [08-15-05]  scan.eml",
-            "2026/2026-12-14_08-15-05_0000.eml",
+            "2026/2026-12-14_08-15-05.000Z.eml",
         ] {
             assert_eq!(parse_file_name(other), None, "{other}");
         }
@@ -282,14 +281,14 @@ mod tests {
     async fn append_list_read_discard() {
         let dir = tempfile::tempdir().unwrap();
         let t = trail(dir.path());
-        let m = mail("2030-01-02_10-20-30_0042");
+        let m = mail("2030-01-02_10-20-30.042Z");
         t.append(&m).await.unwrap();
         t.append(&m).await.unwrap();
-        assert!(
-            dir.path()
-                .join("[2030-01-02] [10-20-30] [0042] scan.eml")
-                .exists()
+        let name = format!(
+            "[2030-01-02] [10-20-30.042Z] [{}] scan.eml",
+            m.id().hash_text()
         );
+        assert!(dir.path().join(name).exists());
         assert_eq!(
             fs::read_dir(dir.path()).unwrap().count(),
             1,
@@ -309,8 +308,8 @@ mod tests {
     async fn incomplete_copy_is_replaced() {
         let dir = tempfile::tempdir().unwrap();
         let t = trail(dir.path());
-        let m = mail("2030-01-02_10-20-30_0042");
-        let path = dir.path().join("[2030-01-02] [10-20-30] [0042] scan.eml");
+        let m = mail("2030-01-02_10-20-30.042Z");
+        let path = dir.path().join(file_name(&m.id()));
         fs::write(&path, b"").unwrap();
         t.append(&m).await.unwrap();
         assert_eq!(fs::read(&path).unwrap(), m.raw());
@@ -324,43 +323,35 @@ mod tests {
     async fn different_content_is_a_conflict() {
         let dir = tempfile::tempdir().unwrap();
         let t = trail(dir.path());
-        t.append(&mail_with("2030-01-02_10-20-30_0001", "a"))
+        // Only possible with a forged id: the hash differs with the content.
+        t.append(&mail_with("2030-01-02_10-20-30.001Z_0badcafe", "a"))
             .await
             .unwrap();
         assert!(matches!(
-            t.append(&mail_with("2030-01-02_10-20-30_0001", "b")).await,
+            t.append(&mail_with("2030-01-02_10-20-30.001Z_0badcafe", "b"))
+                .await,
             Err(TargetError::Conflict(_))
         ));
     }
 
     #[tokio::test]
-    async fn reads_legacy_files_and_ignores_others() {
+    async fn other_files_are_ignored_and_left_alone() {
         let dir = tempfile::tempdir().unwrap();
-        fs::write(
-            dir.path().join("[2026-04-04] [21-15-18] scan.eml"),
-            b"Subject: old\r\n\r\nx\r\n",
-        )
-        .unwrap();
+        // The trail of an older version, a maildir file and a folder.
+        let old = dir.path().join("[2026-04-04] [21-15-18] scan.eml");
+        fs::write(&old, b"Subject: old\r\n\r\nx\r\n").unwrap();
         fs::write(dir.path().join("1760615412.M694844P356Q9.cronicle"), b"x").unwrap();
         fs::create_dir(dir.path().join("2026")).unwrap();
         let t = trail(dir.path());
-        let ids: Vec<MailId> = t.list().await.unwrap().into_iter().collect();
-        let legacy: MailId = "2026-04-04_21-15-18".parse().unwrap();
-        assert_eq!(ids, vec![legacy]);
+        assert!(t.list().await.unwrap().is_empty());
+        let m = mail("2030-01-02_10-20-30.003Z");
+        t.append(&m).await.unwrap();
         assert_eq!(
-            t.read_raw(legacy).await.unwrap(),
-            b"Subject: old\r\n\r\nx\r\n"
+            t.list().await.unwrap().into_iter().collect::<Vec<_>>(),
+            vec![m.id()]
         );
-        // A legacy mail copied into another trail keeps its legacy name.
-        let other = tempfile::tempdir().unwrap();
-        let copy = Mail::from_trail(legacy, t.read_raw(legacy).await.unwrap());
-        trail(other.path()).append(&copy).await.unwrap();
-        assert!(
-            other
-                .path()
-                .join("[2026-04-04] [21-15-18] scan.eml")
-                .exists()
-        );
+        assert_eq!(fs::read(&old).unwrap(), b"Subject: old\r\n\r\nx\r\n");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 4);
     }
 
     #[tokio::test]
@@ -369,7 +360,7 @@ mod tests {
         let root = dir.path().join("not-mounted");
         let t = trail(&root);
         assert!(t.probe().await.is_err());
-        assert!(t.append(&mail("2030-01-02_10-20-30_0003")).await.is_err());
+        assert!(t.append(&mail("2030-01-02_10-20-30.003Z")).await.is_err());
         assert!(!root.exists());
     }
 

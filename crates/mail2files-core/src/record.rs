@@ -77,12 +77,9 @@ impl MailRecord {
     }
 }
 
-/// Receive time of a mail read from a trail: its id in the local time zone.
+/// Receive time of a mail read from a trail: the instant of its id.
 pub(crate) fn received_from_id(id: MailId) -> Timestamp {
-    id.time()
-        .to_zoned_datetime(jiff::tz::TimeZone::system())
-        .map(|z| z.timestamp())
-        .unwrap_or_else(|_| Timestamp::now())
+    id.timestamp()
 }
 
 /// Lower-case hex SHA-256 of `data`.
