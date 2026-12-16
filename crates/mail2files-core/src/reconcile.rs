@@ -83,6 +83,9 @@ struct SinkState {
 impl Engine {
     /// Reads a mail from the first trail that can deliver it.
     async fn load_mail(&self, id: MailId, holders: &[usize]) -> Option<Arc<Mail>> {
+        // Every holder is read and the longest copy wins, so that an empty
+        // or cut-off copy in one trail never becomes the source.
+        let mut best: Option<Vec<u8>> = None;
         for &index in holders {
             let journal = &self.journals[index];
             match journal
@@ -90,23 +93,26 @@ impl Engine {
                 .await
             {
                 Ok(raw) => {
-                    return match tokio::task::spawn_blocking(move || Mail::from_trail(id, raw))
-                        .await
-                    {
-                        Ok(mail) => Some(Arc::new(mail)),
-                        Err(e) => {
-                            error!(mail = %id, error = %e, "cannot prepare mail from trail");
-                            None
-                        }
-                    };
+                    if best.as_ref().is_none_or(|b| raw.len() > b.len()) {
+                        best = Some(raw);
+                    }
                 }
                 Err(e) => {
                     warn!(mail = %id, trail = %journal.name, error = %e, "cannot read mail from trail")
                 }
             }
         }
-        error!(mail = %id, "mail could not be read from any trail");
-        None
+        let Some(raw) = best else {
+            error!(mail = %id, "mail could not be read from any trail");
+            return None;
+        };
+        match tokio::task::spawn_blocking(move || Mail::from_trail(id, raw)).await {
+            Ok(mail) => Some(Arc::new(mail)),
+            Err(e) => {
+                error!(mail = %id, error = %e, "cannot prepare mail from trail");
+                None
+            }
+        }
     }
 
     /// Runs one complete reconcile pass with the given options.

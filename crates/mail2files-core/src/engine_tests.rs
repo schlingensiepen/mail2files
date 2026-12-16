@@ -668,3 +668,34 @@ async fn state_directory_is_locked_by_one_process() {
     drop(held);
     assert!(service.lock().is_ok());
 }
+
+#[tokio::test]
+async fn the_longest_trail_copy_is_the_source() {
+    let fx = Fixture::new();
+    let state = tempfile::tempdir().unwrap();
+    let service = build_from_toml(&config(state.path(), "", TWO_TRAILS_ONE_SINK), &fx.registry)
+        .await
+        .unwrap();
+    // The first trail holds an empty copy (an earlier failed write).
+    let id = put(&fx.journal("trail-b"), "2020-01-01_10-00-00_0001", "full");
+    fx.journal("trail-a")
+        .mails
+        .lock()
+        .unwrap()
+        .insert(id, Vec::new());
+    let report = service
+        .reconcile(ReconcileOptions {
+            window: None,
+            dry_run: false,
+        })
+        .await;
+    assert_eq!(
+        (report.checked, report.delivered, report.unparsable),
+        (1, 1, 0)
+    );
+    assert_eq!(
+        fx.sink("scans").stored_raw.lock().unwrap()[&id],
+        fx.journal("trail-b").raw(id),
+        "delivered from the complete copy"
+    );
+}

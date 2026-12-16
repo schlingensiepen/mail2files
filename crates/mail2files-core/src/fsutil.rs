@@ -51,9 +51,10 @@ pub fn write_atomic(path: &Path, data: &[u8], fsync: bool) -> io::Result<()> {
 /// semantics via a hard link from a fully written temporary file). Returns
 /// `Ok(true)` if the file was created, `Ok(false)` if it already existed.
 ///
-/// On file systems without hard links the file is created with
-/// `create_new` directly (still no-replace, but a crash may leave it
-/// incomplete).
+/// On file systems without hard links the complete temporary file is
+/// renamed to `path` after an exists check: the file still appears only
+/// complete, but no-replace then holds only against writers outside that
+/// short window.
 pub fn write_new(path: &Path, data: &[u8], fsync: bool) -> io::Result<bool> {
     let dir = path
         .parent()
