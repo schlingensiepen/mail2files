@@ -563,9 +563,14 @@ async fn files_removed_from_a_target_are_restored_within_the_window() {
     assert_eq!(sink.ids(), vec![id]);
 }
 
+/// Puts a mail into a trail as the service would: the id gets the hash.
 fn put(journal: &crate::testutil::MemJournal, id: &str, subject: &str) -> crate::mail::MailId {
-    let id: crate::mail::MailId = id.parse().unwrap();
-    journal.mails.lock().unwrap().insert(id, raw(subject));
+    let raw = raw(subject);
+    let id = id
+        .parse::<crate::mail::MailId>()
+        .unwrap()
+        .with_hash(crate::mail::short_hash(&raw));
+    journal.mails.lock().unwrap().insert(id, raw);
     id
 }
 

@@ -70,6 +70,12 @@ pub struct ServerConfig {
     /// Directory for the lock and other small state (ids of rejected mails).
     #[serde(default = "default_state_dir")]
     pub state_dir: PathBuf,
+    /// Time zone of the local date and time in file names (IANA name, for
+    /// example `Europe/Berlin`). Default: the system time zone. Set it, so
+    /// that every process (the service, a `reconcile` from cron) renders the
+    /// same names whatever its `TZ`.
+    #[serde(default)]
+    pub time_zone: Option<String>,
     /// Idle timeout of an SMTP session, default `5m`.
     #[serde(
         default = "default_idle_timeout",
@@ -283,6 +289,7 @@ impl Default for ServerConfig {
             max_message_size: default_max_message_size(),
             allowed_networks: Vec::new(),
             state_dir: default_state_dir(),
+            time_zone: None,
             idle_timeout: default_idle_timeout(),
             max_connections: default_max_connections(),
             max_connections_per_ip: default_max_connections_per_ip(),
@@ -371,6 +378,11 @@ impl Config {
     /// built (see [`crate::Service::build`]).
     pub fn validate(&self) -> Result<(), ConfigError> {
         let invalid = |m: String| Err(ConfigError::Invalid(m));
+        if let Some(zone) = &self.server.time_zone
+            && let Err(e) = jiff::tz::TimeZone::get(zone)
+        {
+            return invalid(format!("server.time_zone {zone:?}: {e}"));
+        }
         if self.targets.is_empty() {
             return invalid("no targets configured; at least one trail is required".into());
         }
@@ -580,6 +592,20 @@ layout = "{id} {filename}"
         assert!(Config::from_toml(dots).unwrap().validate().is_err());
         let timeouts = "[reconcile]\nop_timeout=\"20m\"\nrun_timeout=\"10m\"\n[[target]]\nname=\"a\"\ntype=\"trail\"\n";
         assert!(Config::from_toml(timeouts).unwrap().validate().is_err());
+        let trail = "[[target]]\nname=\"a\"\ntype=\"trail\"\npath=\"/srv/t\"\n";
+        let zone = |z: &str| format!("[server]\ntime_zone = \"{z}\"\n{trail}");
+        assert!(
+            Config::from_toml(&zone("Mars/Olympus"))
+                .unwrap()
+                .validate()
+                .is_err()
+        );
+        assert!(
+            Config::from_toml(&zone("Europe/Berlin"))
+                .unwrap()
+                .validate()
+                .is_ok()
+        );
     }
 
     #[test]

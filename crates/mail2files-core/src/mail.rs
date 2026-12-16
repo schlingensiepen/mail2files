@@ -22,6 +22,28 @@ pub struct MailId {
     hash: Option<u32>,
 }
 
+static LOCAL_ZONE: std::sync::OnceLock<TimeZone> = std::sync::OnceLock::new();
+
+/// Sets the time zone of local dates and times in file names, once per
+/// process (later calls with another zone are refused). Without it, the
+/// system time zone is used.
+pub fn set_local_zone(tz: TimeZone) -> Result<(), String> {
+    let set = LOCAL_ZONE.get_or_init(|| tz.clone());
+    if *set == tz {
+        Ok(())
+    } else {
+        Err(format!(
+            "time zone already set to {:?}",
+            set.iana_name().unwrap_or("?")
+        ))
+    }
+}
+
+/// The time zone of local dates and times in file names.
+pub fn local_zone() -> TimeZone {
+    LOCAL_ZONE.get().cloned().unwrap_or_else(TimeZone::system)
+}
+
 /// The first 8 hex digits of the SHA-256 of `raw`, as a number.
 pub fn short_hash(raw: &[u8]) -> u32 {
     use sha2::{Digest, Sha256};
@@ -71,9 +93,9 @@ impl MailId {
         self.at
     }
 
-    /// Local date and time in the system time zone.
+    /// Local date and time in the zone of file names ([`local_zone`]).
     pub fn local(&self) -> DateTime {
-        self.local_in(&TimeZone::system())
+        self.local_in(&local_zone())
     }
 
     /// Local date and time in `tz`.
@@ -305,13 +327,10 @@ impl Mail {
         mail
     }
 
-    /// Whether the raw mail matches the hash of its id (always true for an
-    /// id without hash). A copy that does not match is damaged.
+    /// Whether the raw mail matches the hash of its id. A copy that does
+    /// not match is damaged.
     pub fn hash_matches(&self) -> bool {
-        self.record
-            .id
-            .hash()
-            .is_none_or(|h| h == short_hash(&self.raw))
+        self.record.id.hash() == Some(short_hash(&self.raw))
     }
 
     /// Whether the MIME parser failed on this mail. Such a mail is kept in

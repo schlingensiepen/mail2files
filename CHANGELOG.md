@@ -38,8 +38,11 @@ their files are ignored and never touched.
   `{year}/[{date}] [{time}.{ms}] [{hash}] {filename}`. `{seq}` is gone.
   An attachment is present exactly when its file exists; files of other
   names are never touched.
-- `Target::missing` returns `Missing { writes, unmappable }`; the reconcile
-  report lists `unmappable` and `damaged_trail_copies`.
+- New `server.time_zone` (default: system): the zone of the local date and
+  time in file names, so the service and a `reconcile` started elsewhere
+  render the same names.
+- A layout with `{stem}` must also contain `{ext}`.
+- The reconcile report lists `damaged_trail_copies`.
 - A `rejected.json` that cannot be read is reported instead of silently
   ignored.
 

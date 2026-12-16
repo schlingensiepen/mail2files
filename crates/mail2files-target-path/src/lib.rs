@@ -5,17 +5,18 @@
 //! name     = "scans"
 //! type     = "path"
 //! path     = "/srv/scans"
-//! layout   = "{year}/[{date}] [{time}.{ms}] {filename}"  # default
+//! layout   = "{year}/[{date}] [{time}.{ms}] [{hash}] {filename}"  # default
 //! filter   = ["pdf", "image/*"]   # optional: extensions or MIME types
 //! fsync    = true                 # optional, default true
 //! allow_ambiguous_layout = false  # optional, see below
 //! ```
 //!
 //! **Names.** Every file name is derived from the mail id (the instant of
-//! acceptance in milliseconds) through the layout; the layout must produce
-//! unique names (see [`Layout`]), otherwise the configuration check fails.
-//! An attachment is present if its file exists. Existing files are never
-//! deleted, and overwritten in one case only:
+//! acceptance in milliseconds and the content hash) through the layout;
+//! the layout must produce unique names (see [`Layout`]), otherwise the
+//! configuration check fails. An attachment is present if its file exists.
+//! Files of other names (for example of older versions) are never touched.
+//! Existing files are never deleted, and overwritten in one case only:
 //!
 //! **Incomplete files.** A file under the attachment's name that holds a
 //! strict beginning of the attachment (empty, or cut off by an earlier
@@ -38,8 +39,8 @@ use std::{
 };
 
 use mail2files_core::{
-    Attachment, Layout, Mail, MailId, Missing, Registry, Target, TargetError, TargetFactory,
-    TargetInstance, async_trait,
+    Attachment, Layout, Mail, MailId, Registry, Target, TargetError, TargetFactory, TargetInstance,
+    async_trait,
     fsutil::{
         create_dir_all_synced, remove_stale_temporaries, require_dir, write_atomic, write_new,
     },
@@ -196,8 +197,6 @@ enum Need {
     Write(PathBuf),
     /// Replace the incomplete file (relative path, its length).
     Repair(PathBuf, u64),
-    /// Missing, but its name cannot be derived (description).
-    Unmappable(String),
 }
 
 impl PathTarget {
@@ -226,10 +225,10 @@ impl PathTarget {
     fn need(&self, id: &MailId, a: &Attachment) -> io::Result<Need> {
         if id.hash().is_none() {
             // Every mail accepted by the service carries its hash.
-            return Ok(Need::Unmappable(format!(
-                "{} (not mappable: id without content hash)",
-                a.filename
-            )));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("mail {id} has no content hash"),
+            ));
         }
         let own = self.layout.render(id, &a.filename);
         let path = self.root.join(&own);
@@ -249,19 +248,18 @@ impl PathTarget {
         self.wanted(attachments).map(|a| self.need(id, a)).collect()
     }
 
-    /// [`Missing`] of a mail from its needs.
-    fn missing_of(needs: Vec<Need>, attachments: Vec<&Attachment>) -> Missing {
-        let mut missing = Missing::default();
+    /// The items `store` writes, from the needs of a mail.
+    fn missing_of(needs: Vec<Need>, attachments: Vec<&Attachment>) -> Vec<String> {
+        let mut missing = Vec::new();
         for (need, a) in needs.into_iter().zip(attachments) {
             match need {
                 Need::Present => {}
-                Need::Write(path) => missing.writes.push(path.display().to_string()),
-                Need::Repair(path, len) => missing.writes.push(format!(
+                Need::Write(path) => missing.push(path.display().to_string()),
+                Need::Repair(path, len) => missing.push(format!(
                     "{} (repair: replaces incomplete file, {len} of {} bytes)",
                     path.display(),
                     a.data.len()
                 )),
-                Need::Unmappable(text) => missing.unmappable.push(text),
             }
         }
         missing
@@ -356,7 +354,7 @@ impl Target for PathTarget {
             let needs = t.needs(&id, &attachments)?;
             for (a, need) in t.wanted(&attachments).zip(needs) {
                 match need {
-                    Need::Present | Need::Unmappable(_) => {}
+                    Need::Present => {}
                     Need::Write(relative) => {
                         let path = t.root.join(&relative);
                         if let Some(parent) = path.parent() {
@@ -393,7 +391,7 @@ impl Target for PathTarget {
         .await
     }
 
-    async fn missing(&self, mail: &Mail) -> Result<Option<Missing>, TargetError> {
+    async fn missing(&self, mail: &Mail) -> Result<Option<Vec<String>>, TargetError> {
         let id = mail.id();
         if !self.layout.is_unique() {
             return Ok(None);
@@ -505,8 +503,8 @@ mod tests {
         n
     }
 
-    fn writes(m: Option<Missing>) -> Vec<String> {
-        m.unwrap().writes
+    fn writes(m: Option<Vec<String>>) -> Vec<String> {
+        m.unwrap()
     }
 
     const FLAT: &str = "layout = \"[{date}] [{time}.{ms}] [{hash}] {filename}\"";
@@ -530,7 +528,7 @@ mod tests {
             .join("2030/[2030-01-02] [10-20-30.042] [0badcafe] scan.pdf");
         assert_eq!(fs::read(&pdf).unwrap(), b"%PDF-1.4 content");
         assert_eq!(count_files(dir.path()), 2);
-        assert_eq!(t.missing(&m).await.unwrap(), Some(Missing::default()));
+        assert_eq!(t.missing(&m).await.unwrap(), Some(vec![]));
     }
 
     #[tokio::test]
@@ -576,7 +574,7 @@ mod tests {
             files,
             vec!["2030-01-02_10-20-30.001Z_0badcafe scan.pdf".to_string()]
         );
-        assert_eq!(t.missing(&m).await.unwrap(), Some(Missing::default()));
+        assert_eq!(t.missing(&m).await.unwrap(), Some(vec![]));
         let mime = create(dir.path(), "filter = [\"image/*\"]");
         mime.store(&mail("2030-01-02_10-20-31.002Z")).await.unwrap();
         assert!(
@@ -612,7 +610,7 @@ mod tests {
             .path()
             .join("2030/[2030-01-02] [10-20-30.010] [0badcafe] scan.pdf");
         fs::write(&pdf, b"edited by someone, longer than the original").unwrap();
-        assert_eq!(t.missing(&m).await.unwrap(), Some(Missing::default()));
+        assert_eq!(t.missing(&m).await.unwrap(), Some(vec![]));
         t.store(&m).await.unwrap();
         assert_eq!(
             fs::read(&pdf).unwrap(),

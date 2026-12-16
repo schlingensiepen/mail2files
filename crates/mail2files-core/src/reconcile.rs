@@ -76,9 +76,6 @@ pub struct ReconcileReport {
     pub failed_targets: Vec<String>,
     /// The writes of this pass (in a dry run: the writes it would do).
     pub writes: Vec<PlannedWrite>,
-    /// What targets lack but cannot name, so nothing is written (files of
-    /// mails of the oldest version that no target holds under a known name).
-    pub unmappable: Vec<PlannedWrite>,
 }
 
 struct SinkState {
@@ -90,8 +87,7 @@ impl Engine {
     /// Reads a mail from the trails that hold it. A copy must match the
     /// content hash of its name; a damaged copy (empty, cut off, changed)
     /// is never used. An incomplete one (a strict beginning of the good
-    /// copy) is replaced, others are reported and left as they are. Ids of
-    /// the oldest version carry no hash: the longest copy is used.
+    /// copy) is replaced, others are reported and left as they are.
     async fn load_mail(
         &self,
         id: MailId,
@@ -120,12 +116,8 @@ impl Engine {
                     Some(hash) if short_hash(&raw) == hash => {
                         good.get_or_insert(raw);
                     }
-                    Some(_) => bad.push((index, raw)),
-                    None => {
-                        if good.as_ref().is_none_or(|g| raw.len() > g.len()) {
-                            good = Some(raw);
-                        }
-                    }
+                    // Every id read from a trail carries its hash.
+                    _ => bad.push((index, raw)),
                 }
             }
             let mail = good.map(|raw| Mail::from_trail(id, raw));
@@ -385,25 +377,12 @@ impl Engine {
                     .call(move |t| async move { t.missing(&probe_mail).await })
                     .await;
                 let items = match missing {
-                    Ok(Some(missing)) => {
-                        let mapped_all = missing.unmappable.is_empty();
-                        for item in missing.unmappable {
-                            warn!(mail = %id, target = %sink.slot.name, item, "cannot map to a file name; not written");
-                            report.unmappable.push(PlannedWrite {
-                                target: sink.slot.name.clone(),
-                                mail: id,
-                                item,
-                            });
-                        }
-                        if missing.writes.is_empty() {
-                            if mapped_all {
-                                report.complete += 1;
-                            }
-                            state.consecutive_failures = 0;
-                            continue;
-                        }
-                        missing.writes
+                    Ok(Some(items)) if items.is_empty() => {
+                        report.complete += 1;
+                        state.consecutive_failures = 0;
+                        continue;
                     }
+                    Ok(Some(items)) => items,
                     Ok(None) => vec!["(target cannot tell; store again)".to_string()],
                     Err(e) => {
                         warn!(mail = %id, target = %sink.slot.name, error = %e, "cannot check target");

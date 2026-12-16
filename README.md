@@ -87,6 +87,7 @@ Durations are written like `30s`, `15m`, `1h30m`, `7d`, `2w`; sizes like
 | `max_message_size` | `32 MiB` | Largest accepted message |
 | `allowed_networks` | `[]` (all) | Allowed client networks in CIDR notation |
 | `state_dir` | `/var/lib/mail2files` | Lock and ids of rejected mails |
+| `time_zone` | system | Zone of the local date and time in file names, e.g. `Europe/Berlin`; set it so that every process renders the same names |
 | `idle_timeout` | `5m` | Idle timeout of a session |
 | `max_connections` | `32` | Concurrent sessions |
 | `max_connections_per_ip` | `8` | Concurrent sessions per client address |
@@ -173,8 +174,9 @@ write, is replaced in place by the complete file from the trail. A file of
 any other content is left as it is.
 
 Layout placeholders: `{year}`, `{month}`, `{day}`, `{date}` (`YYYY-MM-DD`),
-`{time}` (`HH-MM-SS`) and `{ms}` (`mmm`) in local time (system time zone),
-`{hash}` (`hhhhhhhh`), `{id}`, `{filename}`, `{stem}`, `{ext}`. Directory
+`{time}` (`HH-MM-SS`) and `{ms}` (`mmm`) in local time (`server.time_zone`),
+`{hash}` (`hhhhhhhh`), `{id}`, `{filename}`, `{stem}`, `{ext}` (`{stem}`
+needs `{ext}`). Directory
 parts may use placeholders too, so a layout like
 `Scans-{year}/[{date}] [{time}.{ms}] [{hash}] {filename}` starts a new
 folder every year. The file name part must contain `{filename}` (or
