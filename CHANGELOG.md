@@ -12,6 +12,25 @@ API, including the plugin API in `mail2files::core`; patch releases
 tag. The configuration file format and the on-disk formats of the trails
 follow the same rule; incompatible changes are listed here.
 
+## [0.9.2] — 2026-12-16
+
+### Changed
+
+- Incomplete files are repaired. A file in a `path` target under an
+  attachment's name that holds a strict
+  beginning of the attachment (empty or cut off by an earlier failed
+  write) is replaced in place by the complete file, via a temporary file
+  and rename. A mail with a sequence number repairs only its own file
+  name, never a file of another mail of the same second; a mail of an
+  older version without one repairs a file with any sequence number. The
+  dry run marks these writes `repair`. Files of any other
+  content are still never touched, and nothing is ever deleted.
+- Writing a mail into a trail replaces an incomplete copy of that mail
+  (the reconcile worker does not search the trails for such copies; see
+  the next point).
+- The reconcile worker reads a mail from every trail that holds it and
+  uses the longest copy, so an incomplete trail file is never delivered.
+
 ## [0.9.1] — 2026-12-14
 
 The trail becomes a plain folder of mails, and the reconcile worker keeps

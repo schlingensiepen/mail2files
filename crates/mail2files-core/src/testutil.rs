@@ -107,6 +107,8 @@ pub struct MemSink {
     /// `missing` answers `None` (cannot tell).
     pub unlisted: AtomicBool,
     pub store_delay_ms: AtomicU64,
+    /// Raw message of the last store per mail.
+    pub stored_raw: Mutex<BTreeMap<MailId, Vec<u8>>>,
 }
 
 impl MemSink {
@@ -146,6 +148,10 @@ impl Target for MemSink {
             return Err(TargetError::Other("file name too long".into()));
         }
         self.stores.fetch_add(1, Ordering::SeqCst);
+        self.stored_raw
+            .lock()
+            .unwrap()
+            .insert(mail.id(), mail.raw().to_vec());
         self.present.lock().unwrap().insert(mail.id());
         self.partial.lock().unwrap().remove(&mail.id());
         Ok(())

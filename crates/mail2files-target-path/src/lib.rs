@@ -15,7 +15,14 @@
 //! rendered name exists, whatever sequence number the name carries. So
 //! files written by older versions (which numbered every attachment
 //! separately) are recognised, and a mail is never stored twice under
-//! another number. Existing files are never overwritten or deleted.
+//! another number. Existing files are never deleted, and overwritten in
+//! one case only:
+//!
+//! **Incomplete files.** A file under the attachment's name that holds a
+//! strict beginning of the attachment (empty, or cut off by an earlier
+//! failed write) is replaced in place by the complete file, written to a
+//! temporary file and renamed over it. Nothing is lost: the trail holds the
+//! complete content. Any other file of different content is left as it is.
 //!
 //! **Unique names.** The layout must produce unique names (see [`Layout`]);
 //! otherwise the configuration check fails. `allow_ambiguous_layout = true`
@@ -35,7 +42,9 @@ use std::{
 use mail2files_core::{
     Attachment, Layout, Mail, MailId, Registry, Target, TargetError, TargetFactory, TargetInstance,
     async_trait,
-    fsutil::{create_dir_all_synced, remove_stale_temporaries, require_dir, write_new},
+    fsutil::{
+        create_dir_all_synced, remove_stale_temporaries, require_dir, write_atomic, write_new,
+    },
     layout::DEFAULT_LAYOUT,
     parse_params, toml,
 };
@@ -167,6 +176,38 @@ fn same_content(path: &Path, data: &[u8]) -> io::Result<bool> {
     }
 }
 
+/// Whether the file at `path` holds a strict beginning of `data`: empty or
+/// cut off, so that the complete `data` can replace it without loss.
+fn is_incomplete(path: &Path, data: &[u8]) -> io::Result<bool> {
+    // Not following symbolic links: only a regular file is ever replaced.
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && meta.len() < data.len() as u64 => {
+            Ok(data.starts_with(&fs::read(path)?))
+        }
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// What a target holds of one attachment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Holding {
+    Present,
+    Missing,
+    /// An incomplete file (relative path, its length) to be replaced.
+    Incomplete(PathBuf, u64),
+}
+
+/// One file the target lacks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Need {
+    /// Relative path to write.
+    path: PathBuf,
+    /// Length of the incomplete file at `path` that is replaced, if any.
+    replaces: Option<u64>,
+}
+
 /// Directory listings of one operation, so that a directory is read once.
 #[derive(Default)]
 struct Listings(HashMap<PathBuf, Vec<String>>);
@@ -212,20 +253,31 @@ impl PathTarget {
         })
     }
 
-    /// Whether this attachment is present: a file under the mail's own
-    /// name, or a file with the same name except for the sequence number
-    /// (older versions numbered attachments differently) **and the same
-    /// content**. The content check keeps a different mail of the same
-    /// second with an attachment of the same name from counting as present.
-    fn present(&self, id: &MailId, a: &Attachment, listings: &mut Listings) -> io::Result<bool> {
+    /// What the target holds of this attachment. Present: a file under the
+    /// mail's own name, or a file with the same name except for the
+    /// sequence number (older versions numbered attachments differently)
+    /// **and the same content**. The content check keeps a different mail
+    /// of the same second with an attachment of the same name from counting
+    /// as present. Incomplete: no such file, but one of these names holds a
+    /// strict beginning of the attachment.
+    fn holding(&self, id: &MailId, a: &Attachment, listings: &mut Listings) -> io::Result<Holding> {
         let own = self.layout.render(id, &a.filename);
         let pattern = self.layout.render_any_seq(id, &a.filename);
         let (Some(parent), Some(last)) = (pattern.parent(), pattern.file_name()) else {
-            return Ok(false);
+            return Ok(Holding::Missing);
         };
         if Layout::has_wildcard(&parent.to_string_lossy()) {
             // Sequence number in a directory name: only the exact name.
-            return Ok(self.root.join(&own).exists());
+            let path = self.root.join(&own);
+            if is_incomplete(&path, &a.data)? {
+                let len = fs::symlink_metadata(&path)?.len();
+                return Ok(Holding::Incomplete(own, len));
+            }
+            return Ok(if path.exists() {
+                Holding::Present
+            } else {
+                Holding::Missing
+            });
         }
         let own_name = own
             .file_name()
@@ -239,27 +291,50 @@ impl PathTarget {
             .filter(|name| Layout::matches(&last, name))
             .cloned()
             .collect();
+        let mut incomplete = None;
         for name in candidates {
-            if id.has_seq() && name == own_name {
-                return Ok(true);
+            let path = dir.join(&name);
+            // A mail with a sequence number repairs only its own name: an
+            // incomplete file under another number may belong to another
+            // mail of the same second. A mail of an older version has no
+            // number of its own, so any number is a candidate.
+            let repairable = !id.has_seq() || name == own_name;
+            if repairable && is_incomplete(&path, &a.data)? {
+                if incomplete.is_none() {
+                    let len = fs::symlink_metadata(&path)?.len();
+                    incomplete = Some(Holding::Incomplete(parent.join(&name), len));
+                }
+                continue;
             }
-            if same_content(&dir.join(&name), &a.data)? {
-                return Ok(true);
+            if id.has_seq() && name == own_name {
+                return Ok(Holding::Present);
+            }
+            if same_content(&path, &a.data)? {
+                return Ok(Holding::Present);
             }
         }
-        Ok(false)
+        Ok(incomplete.unwrap_or(Holding::Missing))
     }
 
-    /// Relative paths of the attachments the target lacks.
-    fn missing_sync(&self, id: &MailId, attachments: &[Attachment]) -> io::Result<Vec<PathBuf>> {
+    /// The files the target lacks, in attachment order (`None` for an
+    /// attachment that is present).
+    fn needs(&self, id: &MailId, attachments: &[Attachment]) -> io::Result<Vec<Option<Need>>> {
         let mut listings = Listings::default();
-        let mut missing = Vec::new();
+        let mut needs = Vec::new();
         for a in self.wanted(attachments) {
-            if !self.present(id, a, &mut listings)? {
-                missing.push(self.layout.render(id, &a.filename));
-            }
+            needs.push(match self.holding(id, a, &mut listings)? {
+                Holding::Present => None,
+                Holding::Missing => Some(Need {
+                    path: self.layout.render(id, &a.filename),
+                    replaces: None,
+                }),
+                Holding::Incomplete(path, len) => Some(Need {
+                    path,
+                    replaces: Some(len),
+                }),
+            });
         }
-        Ok(missing)
+        Ok(needs)
     }
 
     /// Stores one file of a mail with an ambiguous layout: an existing file
@@ -267,6 +342,11 @@ impl PathTarget {
     /// millisecond suffix.
     fn write_ambiguous(&self, path: &Path, data: &[u8]) -> io::Result<()> {
         if write_new(path, data, self.fsync)? || fs::read(path)? == data {
+            return Ok(());
+        }
+        if is_incomplete(path, data)? {
+            write_atomic(path, data, self.fsync)?;
+            tracing::info!(path = %path.display(), "replaced an incomplete file");
             return Ok(());
         }
         let name = path
@@ -343,15 +423,25 @@ impl Target for PathTarget {
                 }
                 return Ok(());
             }
-            let missing = t.missing_sync(&id, &attachments)?;
-            for a in t.wanted(&attachments) {
-                let relative = t.layout.render(&id, &a.filename);
-                if !missing.contains(&relative) {
-                    continue;
-                }
-                let path = t.root.join(&relative);
+            let needs = t.needs(&id, &attachments)?;
+            for (a, need) in t.wanted(&attachments).zip(needs) {
+                let Some(need) = need else { continue };
+                let path = t.root.join(&need.path);
                 if let Some(parent) = path.parent() {
                     create_dir_all_synced(parent, t.fsync)?;
+                }
+                if need.replaces.is_some() {
+                    // Checked again right before replacing: only a strict
+                    // beginning of this attachment is ever overwritten.
+                    if is_incomplete(&path, &a.data)? {
+                        write_atomic(&path, &a.data, t.fsync)?;
+                        tracing::info!(
+                            mail = %id,
+                            path = %path.display(),
+                            "replaced an incomplete file"
+                        );
+                    }
+                    continue;
                 }
                 // Never replaced. `false`: the name exists already - written
                 // concurrently with the same content, or a different file
@@ -377,12 +467,19 @@ impl Target for PathTarget {
         let attachments = mail.attachments_shared();
         self.blocking(move |t| {
             require_dir(&t.root)?;
-            Ok(Some(
-                t.missing_sync(&id, &attachments)?
-                    .into_iter()
-                    .map(|p| p.display().to_string())
-                    .collect(),
-            ))
+            let mut items = Vec::new();
+            for (a, need) in t.wanted(&attachments).zip(t.needs(&id, &attachments)?) {
+                let Some(need) = need else { continue };
+                items.push(match need.replaces {
+                    None => need.path.display().to_string(),
+                    Some(len) => format!(
+                        "{} (repair: replaces incomplete file, {len} of {} bytes)",
+                        need.path.display(),
+                        a.data.len()
+                    ),
+                });
+            }
+            Ok(Some(items))
         })
         .await
     }
@@ -427,6 +524,23 @@ mod tests {
             .text_body("x")
             .attachment("application/pdf", "scan.pdf", &b"%PDF-1.4 content"[..])
             .attachment("image/png", "photo.png", &b"\x89PNG"[..])
+            .write_to_vec()
+            .unwrap();
+        Mail::new(
+            id.parse().unwrap(),
+            jiff::Timestamp::now(),
+            Envelope::default(),
+            raw,
+        )
+    }
+
+    fn mail_with_pdf(id: &str, pdf: &[u8]) -> Mail {
+        let raw = mail_builder::MessageBuilder::new()
+            .from("a@example.org")
+            .to("b@example.org")
+            .subject("t")
+            .text_body("x")
+            .attachment("application/pdf", "scan.pdf", pdf)
             .write_to_vec()
             .unwrap();
         Mail::new(
@@ -643,6 +757,121 @@ mod tests {
                 .exists()
         );
         assert_eq!(t.missing(&m).await.unwrap(), Some(vec![]));
+    }
+
+    #[tokio::test]
+    async fn incomplete_files_are_replaced_in_place() {
+        // An earlier version created the files but wrote nothing (empty) or
+        // only a beginning (cut off), under its own sequence number.
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = dir.path().join("[2030-01-02] [10-20-30] [0012] scan.pdf");
+        let png = dir.path().join("[2030-01-02] [10-20-30] [0013] photo.png");
+        fs::write(&pdf, b"").unwrap();
+        fs::write(&png, b"\x89P").unwrap();
+        let t = create(
+            dir.path(),
+            "layout = \"[{date}] [{time}] [{seq}] {filename}\"",
+        );
+        let m = mail("2030-01-02_10-20-30");
+        assert_eq!(
+            t.missing(&m).await.unwrap(),
+            Some(vec![
+                "[2030-01-02] [10-20-30] [0012] scan.pdf (repair: replaces incomplete file, 0 of 16 bytes)".to_string(),
+                "[2030-01-02] [10-20-30] [0013] photo.png (repair: replaces incomplete file, 2 of 4 bytes)".to_string(),
+            ])
+        );
+        t.store(&m).await.unwrap();
+        assert_eq!(count_files(dir.path()), 2, "repaired under the same names");
+        assert_eq!(fs::read(&pdf).unwrap(), b"%PDF-1.4 content");
+        assert_eq!(fs::read(&png).unwrap(), b"\x89PNG");
+        assert_eq!(t.missing(&m).await.unwrap(), Some(vec![]));
+    }
+
+    #[tokio::test]
+    async fn incomplete_file_under_own_name_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = create(dir.path(), "");
+        let m = mail("2030-01-02_10-20-30_0042");
+        t.store(&m).await.unwrap();
+        let pdf = dir
+            .path()
+            .join("2030/[2030-01-02] [10-20-30] [0042] scan.pdf");
+        fs::write(&pdf, b"%PDF").unwrap();
+        assert_eq!(t.missing(&m).await.unwrap().unwrap().len(), 1);
+        t.store(&m).await.unwrap();
+        assert_eq!(fs::read(&pdf).unwrap(), b"%PDF-1.4 content");
+        assert_eq!(count_files(dir.path()), 2);
+    }
+
+    #[tokio::test]
+    async fn a_file_that_is_not_a_beginning_is_never_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = create(dir.path(), "");
+        let m = mail("2030-01-02_10-20-30_0042");
+        let pdf = dir
+            .path()
+            .join("2030/[2030-01-02] [10-20-30] [0042] scan.pdf");
+        fs::create_dir_all(pdf.parent().unwrap()).unwrap();
+        // Shorter, but different: edited by someone, left as it is.
+        fs::write(&pdf, b"edited").unwrap();
+        t.store(&m).await.unwrap();
+        assert_eq!(fs::read(&pdf).unwrap(), b"edited");
+        // Same for a foreign sequence number: our copy goes beside it.
+        let dir = tempfile::tempdir().unwrap();
+        let t = create(
+            dir.path(),
+            "layout = \"[{date}] [{time}] [{seq}] {filename}\"",
+        );
+        let other = dir.path().join("[2030-01-02] [10-20-30] [0012] scan.pdf");
+        fs::write(&other, b"%PDF-2").unwrap();
+        let legacy = mail("2030-01-02_10-20-30");
+        t.store(&legacy).await.unwrap();
+        assert_eq!(fs::read(&other).unwrap(), b"%PDF-2");
+        assert_eq!(
+            fs::read(dir.path().join("[2030-01-02] [10-20-30] [0000] scan.pdf")).unwrap(),
+            b"%PDF-1.4 content"
+        );
+    }
+
+    #[tokio::test]
+    async fn incomplete_file_of_another_mail_of_the_same_second_is_left_alone() {
+        // Two mails of one second with an attachment of the same name; both
+        // files are empty. Each mail repairs only its own number.
+        let dir = tempfile::tempdir().unwrap();
+        let t = create(
+            dir.path(),
+            "layout = \"[{date}] [{time}] [{seq}] {filename}\"\nfilter = [\"pdf\"]",
+        );
+        let one = dir.path().join("[2030-01-02] [10-20-30] [0001] scan.pdf");
+        let two = dir.path().join("[2030-01-02] [10-20-30] [0002] scan.pdf");
+        fs::write(&one, b"").unwrap();
+        fs::write(&two, b"").unwrap();
+        let second = mail_with_pdf("2030-01-02_10-20-30_0002", b"%PDF second");
+        let first = mail_with_pdf("2030-01-02_10-20-30_0001", b"%PDF first");
+        t.store(&second).await.unwrap();
+        assert_eq!(fs::read(&one).unwrap(), b"", "not ours, left alone");
+        assert_eq!(fs::read(&two).unwrap(), b"%PDF second");
+        t.store(&first).await.unwrap();
+        assert_eq!(fs::read(&one).unwrap(), b"%PDF first");
+        assert_eq!(count_files(dir.path()), 2);
+    }
+
+    #[tokio::test]
+    async fn forced_ambiguous_layout_replaces_an_incomplete_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = create(
+            dir.path(),
+            "layout = \"Scans-{year}/{filename}\"\nallow_ambiguous_layout = true",
+        );
+        let folder = dir.path().join("Scans-2030");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("scan.pdf"), b"").unwrap();
+        t.store(&mail("2030-01-02_10-20-30_0001")).await.unwrap();
+        assert_eq!(
+            fs::read(folder.join("scan.pdf")).unwrap(),
+            b"%PDF-1.4 content"
+        );
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 2);
     }
 
     #[tokio::test]

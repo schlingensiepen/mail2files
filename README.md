@@ -150,8 +150,19 @@ Attachment names are sanitized: characters that are invalid on common
 file systems (including SMB shares) are replaced, leading dots and trailing
 dots and spaces are removed, names are limited to 150 bytes (the extension
 is kept), and names that differ only in case get a suffix such as
-`scan (2).pdf`. Existing files are never overwritten or deleted. On file systems without hard links (some SMB/CIFS shares)
-new files are created by check-and-rename; a warning is logged once.
+`scan (2).pdf`. Every file is written to a hidden temporary file in the
+same folder and appears under its name only when it is complete, so a
+failed write never leaves an empty or cut-off file behind. On file systems
+without hard links (some SMB/CIFS shares) new files are created by
+check-and-rename; a warning is logged once.
+
+Existing files are never deleted, and overwritten in one case only: a
+file under an attachment's name (its own sequence number; for a mail of an
+older version without one, any) that holds a
+strict beginning of the attachment, that is an empty or cut-off file left
+by an earlier failed write, is replaced in place by the complete file from
+the trail. A file of any other content is left as it is. Writing a mail
+into a trail likewise replaces an incomplete copy of that mail.
 
 Layout placeholders: `{year}`, `{month}`, `{day}`, `{date}` (`YYYY-MM-DD`),
 `{time}` (`HH-MM-SS`), `{seq}` (`NNNN`), `{id}`, `{filename}`, `{stem}`,
@@ -194,11 +205,13 @@ unavailable target comes back.
    (`reconcile.window`, default the last 7 days; newest first) and every
    target with `refill = true`, mail2files works out which files the
    target should hold and writes those that are missing (see *Presence*
-   above). Nothing is ever deleted or overwritten, so a file removed,
-   moved or renamed in a target within the window is written again.
+   above), and replaces incomplete files. Nothing is ever deleted, so a
+   file removed, moved or renamed in a target within the window is
+   written again. If the trails disagree, the longest copy of a mail is
+   the source, so an incomplete trail file is never delivered.
 3. **Dry run.** `mail2files reconcile --dry-run` runs the same pass but
    only prints every write it would do (`would write <target> <mail>
-   <path>`) and a summary. `--all` checks every mail in the trails instead
+   <path>`; a replaced incomplete file is marked `repair`) and a summary. `--all` checks every mail in the trails instead
    of the window, `--window 30d` another window. Use it before the first
    start on existing folders to see that existing files are recognised.
 
@@ -380,7 +393,8 @@ taken (use `Registry::replace` to override a built-in type deliberately).
 Implementing `Target::missing` lets the reconcile worker (and its dry
 run) see which parts of a mail a target lacks; without it, every mail of
 the window is stored again, so `store` must recognise what it already
-holds. A target never overwrites or deletes existing objects.
+holds. A target never deletes existing objects and overwrites only an
+incomplete copy of the very same content.
 
 ## Development
 

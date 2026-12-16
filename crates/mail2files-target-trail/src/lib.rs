@@ -25,7 +25,7 @@ use std::{
 
 use mail2files_core::{
     Journal, Mail, MailId, Registry, TargetError, TargetFactory, TargetInstance, async_trait,
-    fsutil::{is_temporary, remove_stale_temporaries, require_dir, write_new},
+    fsutil::{is_temporary, remove_stale_temporaries, require_dir, write_atomic, write_new},
     parse_params, toml,
 };
 use serde::Deserialize;
@@ -164,13 +164,24 @@ impl Journal for TrailTarget {
             let path = t.path(&id);
             // No-replace creation: of two concurrent writers of the same id
             // exactly one creates the file; the other compares content.
-            if !write_new(&path, &raw, t.fsync)? && fs::read(&path)? != *raw {
-                return Err(TargetError::Conflict(format!(
-                    "{} holds a different mail",
-                    path.display()
-                )));
+            if write_new(&path, &raw, t.fsync)? {
+                return Ok(());
             }
-            Ok(())
+            let existing = fs::read(&path)?;
+            if existing == *raw {
+                return Ok(());
+            }
+            // An empty or cut-off copy of this very mail (strict beginning)
+            // is replaced by the complete one; nothing is lost.
+            if existing.len() < raw.len() && raw.starts_with(&existing) {
+                write_atomic(&path, &raw, t.fsync)?;
+                tracing::info!(path = %path.display(), "replaced an incomplete trail file");
+                return Ok(());
+            }
+            Err(TargetError::Conflict(format!(
+                "{} holds a different mail",
+                path.display()
+            )))
         })
         .await
     }
@@ -292,6 +303,21 @@ mod tests {
         t.discard(m.id()).await.unwrap();
         t.discard(m.id()).await.unwrap();
         assert!(t.list().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn incomplete_copy_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = trail(dir.path());
+        let m = mail("2030-01-02_10-20-30_0042");
+        let path = dir.path().join("[2030-01-02] [10-20-30] [0042] scan.eml");
+        fs::write(&path, b"").unwrap();
+        t.append(&m).await.unwrap();
+        assert_eq!(fs::read(&path).unwrap(), m.raw());
+        fs::write(&path, &m.raw()[..10]).unwrap();
+        t.append(&m).await.unwrap();
+        assert_eq!(fs::read(&path).unwrap(), m.raw());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[tokio::test]
