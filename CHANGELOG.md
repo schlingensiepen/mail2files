@@ -5,12 +5,18 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Versioning
 
-The crates follow [Semantic Versioning](https://semver.org/). While the
-version is `0.x`, a minor release (`0.1` → `0.2`) may change the public
-API, including the plugin API in `mail2files::core`; patch releases
-(`0.1.0` → `0.1.1`) stay compatible. Derived binaries should pin a release
+The crates follow [Semantic Versioning](https://semver.org/). From 1.0
+on, only a major release (`1.x` → `2.0`) may change the public API,
+including the plugin API in `mail2files::core`; minor and patch releases
+stay compatible. Derived binaries should pin a release
 tag. The configuration file format and the on-disk formats of the trails
 follow the same rule; incompatible changes are listed here.
+
+## [1.0.0] — 2026-12-26
+
+First stable release. Same code as 0.9.3; it has run in production as a
+replacement for an earlier gateway, with every attachment verified
+byte-identical in all targets.
 
 ## [0.9.3] — 2026-12-16
 
