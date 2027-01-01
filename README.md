@@ -224,8 +224,8 @@ unavailable target comes back.
 A mail the MIME parser cannot handle is kept in the trails but not
 delivered to other targets. A mail that fails (for example because the
 target rejects its file name) is logged and skipped; the pass continues
-and tries it again next time. A target that times out, or fails five mails
-in a row, is skipped for the rest of the pass. A pass that exceeds
+and tries it again next time. A target that fails five mails in a row is
+skipped for the rest of the pass. A pass that exceeds
 `run_timeout` is aborted and re-queued; since the newest mails come first,
 the most recent outage is handled first (after the trails have filled each
 other, which comes first in every pass).
